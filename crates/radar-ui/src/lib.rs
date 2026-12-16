@@ -12,7 +12,7 @@ pub mod processes_view;
 pub mod theme;
 pub mod wsl_view;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use egui::{CornerRadius, Key, Margin, RichText, Stroke};
 use radar_core::{
@@ -20,7 +20,7 @@ use radar_core::{
     ProcessTree, SystemSnapshot,
 };
 
-use crate::header::{search_input_id, show_header, TabCounts};
+use crate::header::{render_footer, search_input_id, show_header, TabCounts};
 use crate::inspector::show_inspector_panel;
 use crate::overlays::{
     show_kill_confirm_overlay, show_toast_stack, PendingKillConfirm, TimedToast,
@@ -89,6 +89,93 @@ pub enum EscapeEffect {
     RequestedHide,
 }
 
+/// Maximum number of rolling telemetry samples retained per process for Inspector sparklines.
+pub(crate) const TELEMETRY_HISTORY_CAPACITY: usize = 24;
+const TELEMETRY_SEED_SAMPLES: usize = 20;
+
+/// Rolling per-process CPU% and Memory (MB) samples rendered by the Process Inspector sparklines.
+#[derive(Debug, Clone)]
+pub(crate) struct ProcessHistory {
+    pub cpu_samples: Vec<f32>,
+    pub mem_mb_samples: Vec<f32>,
+}
+
+impl ProcessHistory {
+    /// Seed a deterministic, calm baseline tail ending at the exact current `(cpu, mem_mb)` so
+    /// static `--demo` / `--screenshot` frames render crisp sparklines while live runs append real
+    /// samples on every new snapshot timestamp.
+    pub(crate) fn seeded(pid: u32, cpu: f32, mem_mb: f32) -> Self {
+        let cpu = if cpu.is_finite() { cpu.max(0.0) } else { 0.0 };
+        let mem_mb = if mem_mb.is_finite() {
+            mem_mb.max(0.0)
+        } else {
+            0.0
+        };
+
+        let mut cpu_samples = Vec::with_capacity(TELEMETRY_HISTORY_CAPACITY);
+        let mut mem_mb_samples = Vec::with_capacity(TELEMETRY_HISTORY_CAPACITY);
+
+        let phase = ((pid.wrapping_mul(37) % 31) as f32) * 0.21;
+        let denom = (TELEMETRY_SEED_SAMPLES - 1) as f32;
+
+        for i in 0..TELEMETRY_SEED_SAMPLES {
+            if i + 1 == TELEMETRY_SEED_SAMPLES {
+                cpu_samples.push(cpu);
+                mem_mb_samples.push(mem_mb);
+                continue;
+            }
+            let t = i as f32 / denom;
+            let fade = 1.0 - t;
+
+            let c = if cpu <= 0.05 {
+                cpu
+            } else {
+                let wave = ((t * 7.2 + phase).sin() * 0.16
+                    + (t * 13.5 + phase * 1.6).cos() * 0.07)
+                    * (0.35 + 0.65 * fade);
+                (cpu * (1.0 + wave - 0.04 * fade)).max(0.0)
+            };
+            cpu_samples.push(c);
+
+            let m = if mem_mb <= 0.1 {
+                mem_mb
+            } else {
+                let wave = ((t * 5.2 + phase * 0.9).sin() * 0.035
+                    + (t * 10.5 + phase).cos() * 0.015)
+                    * (0.25 + 0.75 * fade);
+                let ramp = -0.06 * fade;
+                (mem_mb * (1.0 + ramp + wave)).max(0.0)
+            };
+            mem_mb_samples.push(m);
+        }
+
+        Self {
+            cpu_samples,
+            mem_mb_samples,
+        }
+    }
+
+    /// Append a new live `(cpu, mem_mb)` sample, evicting the oldest entry past capacity.
+    pub(crate) fn push_sample(&mut self, cpu: f32, mem_mb: f32) {
+        let cpu = if cpu.is_finite() { cpu.max(0.0) } else { 0.0 };
+        let mem_mb = if mem_mb.is_finite() {
+            mem_mb.max(0.0)
+        } else {
+            0.0
+        };
+
+        if self.cpu_samples.len() >= TELEMETRY_HISTORY_CAPACITY {
+            self.cpu_samples.remove(0);
+        }
+        self.cpu_samples.push(cpu);
+
+        if self.mem_mb_samples.len() >= TELEMETRY_HISTORY_CAPACITY {
+            self.mem_mb_samples.remove(0);
+        }
+        self.mem_mb_samples.push(mem_mb);
+    }
+}
+
 /// Stateful controller for the `egui` Dev Process Radar interface.
 #[derive(Debug)]
 pub struct RadarUiState {
@@ -114,6 +201,8 @@ pub struct RadarUiState {
     pub(crate) pending_confirm: Option<PendingKillConfirm>,
     pub(crate) toasts: Vec<TimedToast>,
     pub(crate) next_toast_id: u64,
+    pub(crate) telemetry_history: HashMap<ProcessIdentity, ProcessHistory>,
+    pub(crate) last_telemetry_timestamp_ms: Option<u64>,
 }
 
 impl Default for RadarUiState {
@@ -139,6 +228,8 @@ impl Default for RadarUiState {
             pending_confirm: None,
             toasts: Vec::new(),
             next_toast_id: 1,
+            telemetry_history: HashMap::new(),
+            last_telemetry_timestamp_ms: None,
         }
     }
 }
@@ -344,6 +435,50 @@ impl RadarUiState {
         }
     }
 
+    /// Record or seed per-process rolling CPU% and Memory MB telemetry samples for `snapshot`.
+    /// Appends live samples whenever `snapshot.timestamp_ms` advances and prunes exited processes.
+    pub(crate) fn record_snapshot_telemetry(&mut self, snapshot: &SystemSnapshot) {
+        let is_new_tick = self.last_telemetry_timestamp_ms != Some(snapshot.timestamp_ms);
+        let all_procs = snapshot.all_processes();
+
+        if all_procs.is_empty() {
+            if is_new_tick {
+                self.telemetry_history.clear();
+                self.last_telemetry_timestamp_ms = Some(snapshot.timestamp_ms);
+            }
+            return;
+        }
+
+        const BYTES_PER_MB: f32 = 1024.0 * 1024.0;
+        for proc in &all_procs {
+            let id = proc.identity();
+            let cpu = proc.cpu_percent.max(0.0);
+            let mem_mb = proc.memory_bytes as f32 / BYTES_PER_MB;
+            match self.telemetry_history.get_mut(&id) {
+                Some(hist) => {
+                    if is_new_tick {
+                        hist.push_sample(cpu, mem_mb);
+                    }
+                }
+                None => {
+                    self.telemetry_history
+                        .insert(id, ProcessHistory::seeded(proc.pid, cpu, mem_mb));
+                }
+            }
+        }
+
+        if is_new_tick {
+            let live: HashSet<ProcessIdentity> = all_procs.iter().map(|p| p.identity()).collect();
+            self.telemetry_history.retain(|id, _| live.contains(id));
+            self.last_telemetry_timestamp_ms = Some(snapshot.timestamp_ms);
+        }
+    }
+
+    /// Look up the rolling CPU% and Memory MB telemetry history for a live process identity.
+    pub(crate) fn process_history(&self, id: &ProcessIdentity) -> Option<&ProcessHistory> {
+        self.telemetry_history.get(id)
+    }
+
     /// Render one frame of **Dev Process Radar** and return rich frame outputs
     /// (user actions, hide/refresh/quit requests, and live toggle states).
     ///
@@ -359,6 +494,9 @@ impl RadarUiState {
             apply_theme_mode(ctx, self.dark_mode);
             self.applied_theme_mode = Some(self.dark_mode);
         }
+
+        // Update per-process rolling sparkline telemetry buffer
+        self.record_snapshot_telemetry(snapshot);
 
         // Apply queued `--select-first` once processes arrive
         if self.select_first_pending && !snapshot.all_processes().is_empty() {
@@ -394,7 +532,10 @@ impl RadarUiState {
         // Refresh palette if user toggled Dark/Light inside the header
         let palette = RadarPalette::for_mode(self.dark_mode);
 
-        // 2. Collapsible Right-Hand Process Inspector Drawer (must precede CentralPanel)
+        // 2. Bottom Raycast-Style Status & Shortcut Footer (spans full width before Inspector & CentralPanel)
+        render_footer(ctx, self, snapshot, &stats, tab_counts, &palette);
+
+        // 3. Collapsible Right-Hand Process Inspector Drawer (must precede CentralPanel)
         show_inspector_panel(
             ctx,
             self,
@@ -513,6 +654,7 @@ impl RadarUiState {
             tab3,
             arrow_down,
             arrow_up,
+            enter_inspect,
         ) = ctx.input(|i| {
             let no_mods = !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.alt;
             (
@@ -526,6 +668,7 @@ impl RadarUiState {
                 !search_focused && !confirm_open && no_mods && i.key_pressed(Key::Num3),
                 !confirm_open && i.key_pressed(Key::ArrowDown),
                 !confirm_open && i.key_pressed(Key::ArrowUp),
+                !search_focused && !confirm_open && no_mods && i.key_pressed(Key::Enter),
             )
         });
 
@@ -574,6 +717,8 @@ impl RadarUiState {
                 self.move_selection(1, snapshot);
             } else if arrow_up {
                 self.move_selection(-1, snapshot);
+            } else if enter_inspect && self.selected.is_none() {
+                self.select_first_visible(snapshot);
             }
         }
     }
@@ -989,5 +1134,93 @@ mod tests {
             "expected inspector side panel to reserve ~360px, remaining width {:.1}px",
             central_rect.width()
         );
+        // Bottom 26px footer anchors cleanly along bottom edge of the 780px window
+        let footer_h = screen.bottom() - central_rect.bottom();
+        assert!(
+            (22.0..=30.0).contains(&footer_h),
+            "expected compact ~26px footer height, got {footer_h:.1}px"
+        );
+    }
+
+    #[test]
+    fn telemetry_history_seeds_appends_caps_and_prunes() {
+        let mut demo = DemoDataProvider::new();
+        let snap1 = demo.collect_system_snapshot();
+        let mut state = RadarUiState::new();
+
+        // First call seeds baseline history ending at exact current value
+        state.record_snapshot_telemetry(&snap1);
+        let next_dev = snap1.find_by_port(3000)[0];
+        let id = next_dev.identity();
+        let hist = state.process_history(&id).expect("seeded history");
+        assert_eq!(hist.cpu_samples.len(), TELEMETRY_SEED_SAMPLES);
+        assert_eq!(hist.mem_mb_samples.len(), TELEMETRY_SEED_SAMPLES);
+        assert!((hist.cpu_samples.last().unwrap() - next_dev.cpu_percent).abs() < 1e-4);
+
+        // Same timestamp does NOT double-push
+        state.record_snapshot_telemetry(&snap1);
+        assert_eq!(
+            state.process_history(&id).unwrap().cpu_samples.len(),
+            TELEMETRY_SEED_SAMPLES
+        );
+
+        // Advancing timestamps appends up to TELEMETRY_HISTORY_CAPACITY (24) and stays capped
+        for _ in 0..10 {
+            let next_snap = demo.collect_system_snapshot();
+            state.record_snapshot_telemetry(&next_snap);
+        }
+        let capped = state.process_history(&id).unwrap();
+        assert_eq!(capped.cpu_samples.len(), TELEMETRY_HISTORY_CAPACITY);
+        assert_eq!(capped.mem_mb_samples.len(), TELEMETRY_HISTORY_CAPACITY);
+
+        // Removing a process prunes its telemetry entry on the next tick
+        let mut pruned_snap = demo.collect_system_snapshot();
+        pruned_snap.host_processes.retain(|p| p.pid != id.pid);
+        state.record_snapshot_telemetry(&pruned_snap);
+        assert!(state.process_history(&id).is_none());
+    }
+
+    #[test]
+    fn wsl_process_inspector_and_enter_shortcut_render_cleanly() {
+        let snap = demo_snapshot();
+        let ctx = egui::Context::default();
+        let mut state = RadarUiState::new();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1240.0, 780.0));
+
+        // Pressing Enter with no selection selects the first visible process
+        let enter_raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: Some(Key::Enter),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(enter_raw, |ctx| {
+            let _ = state.show_frame(ctx, &snap);
+        });
+        assert!(state.selected.is_some());
+
+        // Selecting a WSL process exercises the WSL / Linux badge + sparklines in both themes
+        let wsl_proc = snap
+            .all_processes()
+            .into_iter()
+            .find(|p| p.origin.is_wsl() && !p.ports.is_empty())
+            .expect("demo has listening WSL process");
+        state.selected = Some(wsl_proc.identity());
+        for dark in [true, false] {
+            state.set_dark_mode(dark);
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                let _ = state.show_frame(ctx, &snap);
+            });
+            assert!(state.process_history(&wsl_proc.identity()).is_some());
+        }
     }
 }

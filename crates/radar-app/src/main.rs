@@ -8,6 +8,7 @@
 
 mod cli;
 mod collector_loop;
+mod fonts;
 mod icon;
 mod png_writer;
 mod tray;
@@ -99,6 +100,7 @@ impl RadarApp {
             !is_screenshot,
         );
 
+        let _loaded_fonts = fonts::install_system_fonts(&cc.egui_ctx);
         RadarUiState::apply_theme_mode(&cc.egui_ctx, cli.dark_mode);
         let mut ui_state = RadarUiState::new();
         ui_state.set_tab(cli.initial_tab);
