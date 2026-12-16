@@ -12,13 +12,14 @@ mod actions;
 mod containers;
 mod procfs;
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufReader, Write};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use radar_core::{
-    decode_jsonl, encode_jsonl, AgentCommand, AgentEvent, WslDistroSnapshot, WSL_PROTOCOL_VERSION,
+    decode_jsonl, encode_jsonl, read_limited_line, AgentCommand, AgentEvent, LineRead,
+    WslDistroSnapshot, WSL_PROTOCOL_VERSION,
 };
 
 use crate::actions::kill_process;
@@ -28,6 +29,7 @@ use crate::procfs::ProcCollector;
 const DEFAULT_INTERVAL_MS: u64 = 1_500;
 const MIN_INTERVAL_MS: u64 = 250;
 const MAX_INTERVAL_MS: u64 = 60_000;
+const MAX_AGENT_STDIN_LINE_BYTES: usize = 256 * 1024;
 
 enum StdinMsg {
     Command(AgentCommand),
@@ -110,32 +112,46 @@ fn spawn_stdin_reader() -> mpsc::Receiver<StdinMsg> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let stdin = io::stdin();
-        let mut locked = stdin.lock();
-        let mut line = String::new();
+        let mut locked = BufReader::new(stdin.lock());
+        let mut line_buf = Vec::new();
         loop {
-            line.clear();
-            match locked.read_line(&mut line) {
-                Ok(0) => {
+            match read_limited_line(&mut locked, &mut line_buf, MAX_AGENT_STDIN_LINE_BYTES) {
+                Ok(LineRead::Eof) | Err(_) => {
                     let _ = tx.send(StdinMsg::Eof);
                     break;
                 }
-                Ok(_) => {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
+                Ok(LineRead::TooLong) => {
+                    if tx
+                        .send(StdinMsg::ParseError(format!(
+                            "command JSONL line exceeded {MAX_AGENT_STDIN_LINE_BYTES} byte limit"
+                        )))
+                        .is_err()
+                    {
+                        break;
                     }
-                    let msg = match decode_jsonl::<AgentCommand>(trimmed) {
-                        Ok(cmd) => StdinMsg::Command(cmd),
-                        Err(err) => StdinMsg::ParseError(format!("invalid command JSONL: {err}")),
+                }
+                Ok(LineRead::Line) => {
+                    let msg = match std::str::from_utf8(&line_buf) {
+                        Ok(s) => {
+                            let trimmed = s.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            match decode_jsonl::<AgentCommand>(trimmed) {
+                                Ok(cmd) => StdinMsg::Command(cmd),
+                                Err(err) => {
+                                    StdinMsg::ParseError(format!("invalid command JSONL: {err}"))
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            StdinMsg::ParseError(format!("invalid UTF-8 command line: {err}"))
+                        }
                     };
                     let is_shutdown = matches!(msg, StdinMsg::Command(AgentCommand::Shutdown));
                     if tx.send(msg).is_err() || is_shutdown {
                         break;
                     }
-                }
-                Err(_) => {
-                    let _ = tx.send(StdinMsg::Eof);
-                    break;
                 }
             }
         }

@@ -84,7 +84,7 @@ mod win_impl {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::process::CommandExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::OnceLock;
     use std::time::{Duration, Instant};
@@ -198,6 +198,12 @@ mod win_impl {
         }
     }
 
+    fn system_explorer_exe_path() -> PathBuf {
+        let win_dir = crate::trust::system_windows_directory()
+            .unwrap_or_else(|| r"C:\Windows".to_string());
+        Path::new(&win_dir).join("explorer.exe")
+    }
+
     /// Open a folder or reveal a file in Windows Explorer without shell interpolation.
     pub fn open_folder(
         path: &str,
@@ -209,7 +215,7 @@ mod win_impl {
         let select_file = force_select.unwrap_or_else(|| Path::new(&prelim.path).is_file());
         let target = build_explorer_target(path, origin, select_file)?;
 
-        let mut cmd = Command::new("explorer.exe");
+        let mut cmd = Command::new(system_explorer_exe_path());
         if target.select_file {
             cmd.raw_arg(format_explorer_select_raw_arg(&target.path));
         } else {
@@ -619,10 +625,29 @@ mod win_impl {
             }
         }
 
-        if killed_pids.is_empty() {
-            if let Some(err) = root_err {
+        if let Some(err) = root_err {
+            if killed_pids.is_empty() {
                 return Err(err);
             }
+            let msg = if skipped_denied > 0 {
+                format!(
+                    "Terminated {} child process(es), but failed to terminate root PID {}: {err} ({} child(ren) access denied)",
+                    killed_pids.len(),
+                    target.pid,
+                    skipped_denied
+                )
+            } else {
+                format!(
+                    "Terminated {} child process(es), but failed to terminate root PID {}: {err}",
+                    killed_pids.len(),
+                    target.pid
+                )
+            };
+            return Ok(ActionOutcome {
+                ok: false,
+                message: msg,
+                affected_pids: killed_pids,
+            });
         }
 
         let msg = if skipped_denied > 0 {

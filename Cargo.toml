@@ -31,8 +31,6 @@ egui_extras = { version = "0.33", default-features = false }
 eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 
 windows-sys = "0.61"
-tray-icon = "0.28"
-global-hotkey = "0.11"
 
 [profile.release]
 lto = "thin"

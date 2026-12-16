@@ -19,19 +19,22 @@ pub mod utf16;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
+use crossbeam_channel::{bounded, Receiver, TryRecvError};
 use radar_core::{
     is_wsl_vm_process, ActionOutcome, AgentCommand, ContainerActionKind, ContainerRuntime,
     CoreError, KillMode, KillScope, ProcessInfo, WslDistroSnapshot, WslHostStatus, WslManager,
 };
 
 pub use crate::pipe::{
-    apply_no_window, stage_agent_binary, AgentBinarySource, DistroPipe, CREATE_NO_WINDOW_FLAG,
-    DEFAULT_REMOTE_AGENT_PATH,
+    apply_no_window, run_command_with_timeout, stage_agent_binary, system_wsl_exe_path,
+    AgentBinarySource, DistroPipe, CREATE_NO_WINDOW_FLAG, DEFAULT_REMOTE_AGENT_PATH,
 };
 pub use crate::utf16::{decode_wsl_output, parse_running_distros, windows_path_to_wsl_path};
 
@@ -114,10 +117,10 @@ impl DistroChannel for DistroPipe {
     }
 }
 
-trait WslHostBackend: Send + fmt::Debug {
-    fn list_running_distros(&mut self) -> Result<Vec<String>, BackendDiscoveryError>;
+trait WslHostBackend: Send + Sync + fmt::Debug {
+    fn list_running_distros(&self) -> Result<Vec<String>, BackendDiscoveryError>;
     fn open_pipe(
-        &mut self,
+        &self,
         distro: &str,
         binary_source: Option<&AgentBinarySource>,
         remote_agent_path: &str,
@@ -129,26 +132,24 @@ trait WslHostBackend: Send + fmt::Debug {
 struct SystemWslBackend;
 
 impl WslHostBackend for SystemWslBackend {
-    fn list_running_distros(&mut self) -> Result<Vec<String>, BackendDiscoveryError> {
-        let mut cmd = Command::new("wsl.exe");
+    fn list_running_distros(&self) -> Result<Vec<String>, BackendDiscoveryError> {
+        let mut cmd = Command::new(system_wsl_exe_path());
         apply_no_window(&mut cmd);
         cmd.args(["--list", "--running", "--quiet"])
-            .env("WSL_UTF8", "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .env("WSL_UTF8", "1");
 
-        let output = match cmd.output() {
-            Ok(out) => out,
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                return Err(BackendDiscoveryError::Unavailable);
-            }
-            Err(err) => {
-                return Err(BackendDiscoveryError::Other(format!(
-                    "failed to invoke wsl.exe: {err}"
-                )));
-            }
-        };
+        let output =
+            match run_command_with_timeout(cmd, None, Duration::from_secs(5)) {
+                Ok(out) => out,
+                Err(CoreError::NotFound(_)) => {
+                    return Err(BackendDiscoveryError::Unavailable);
+                }
+                Err(err) => {
+                    return Err(BackendDiscoveryError::Other(format!(
+                        "failed to invoke wsl.exe: {err}"
+                    )));
+                }
+            };
 
         if !output.status.success() {
             let stdout_text = decode_wsl_output(&output.stdout);
@@ -177,7 +178,7 @@ impl WslHostBackend for SystemWslBackend {
     }
 
     fn open_pipe(
-        &mut self,
+        &self,
         distro: &str,
         binary_source: Option<&AgentBinarySource>,
         remote_agent_path: &str,
@@ -185,11 +186,25 @@ impl WslHostBackend for SystemWslBackend {
     ) -> Result<Box<dyn DistroChannel>, CoreError> {
         let guest_exec_path = match binary_source {
             Some(source) => stage_agent_binary(distro, source, remote_agent_path)?,
-            None => remote_agent_path.to_string(),
+            None => {
+                if remote_agent_path.is_empty() {
+                    return Err(CoreError::WslError(
+                        "no WSL agent binary source or explicit guest path configured".into(),
+                    ));
+                }
+                remote_agent_path.to_string()
+            }
         };
         let pipe = DistroPipe::spawn_wsl(distro, &guest_exec_path, poll_interval_ms)?;
         Ok(Box::new(pipe))
     }
+}
+
+type DiscoveryResult = Result<Vec<String>, BackendDiscoveryError>;
+
+struct InFlightOpen {
+    epoch: u64,
+    rx: Receiver<Result<Box<dyn DistroChannel>, CoreError>>,
 }
 
 /// Zero-wake WSL2 host manager maintaining at most one persistent JSONL pipe per running distro.
@@ -198,7 +213,7 @@ pub struct NativeWslManager {
     binary_source: Option<AgentBinarySource>,
     remote_agent_path: String,
     distro_refresh_interval: Duration,
-    backend: Box<dyn WslHostBackend>,
+    backend: Arc<dyn WslHostBackend>,
     pipes: HashMap<String, Box<dyn DistroChannel>>,
     running_distros: Vec<String>,
     last_distro_refresh: Option<Instant>,
@@ -206,6 +221,10 @@ pub struct NativeWslManager {
     next_request_id: u64,
     last_error: Option<String>,
     wsl_unavailable: bool,
+    async_io: bool,
+    epoch: Arc<AtomicU64>,
+    in_flight_discovery: Option<(u64, Receiver<DiscoveryResult>)>,
+    in_flight_opens: HashMap<String, InFlightOpen>,
 }
 
 impl fmt::Debug for NativeWslManager {
@@ -229,7 +248,10 @@ impl Default for NativeWslManager {
 impl NativeWslManager {
     pub fn new(config: WslConfig) -> Self {
         let binary_source = AgentBinarySource::resolve_default(config.agent_binary_path.as_deref());
-        Self::with_backend(config, binary_source, Box::new(SystemWslBackend))
+        let mut mgr =
+            Self::with_backend(config, binary_source, Box::new(SystemWslBackend));
+        mgr.async_io = true;
+        mgr
     }
 
     fn with_backend(
@@ -242,7 +264,7 @@ impl NativeWslManager {
             binary_source,
             remote_agent_path: DEFAULT_REMOTE_AGENT_PATH.to_string(),
             distro_refresh_interval: DEFAULT_DISTRO_REFRESH_INTERVAL,
-            backend,
+            backend: Arc::from(backend),
             pipes: HashMap::new(),
             running_distros: Vec::new(),
             last_distro_refresh: None,
@@ -250,7 +272,17 @@ impl NativeWslManager {
             next_request_id: 1,
             last_error: None,
             wsl_unavailable: false,
+            async_io: false,
+            epoch: Arc::new(AtomicU64::new(0)),
+            in_flight_discovery: None,
+            in_flight_opens: HashMap::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_async_io(mut self, enabled: bool) -> Self {
+        self.async_io = enabled;
+        self
     }
 
     /// Override the agent binary source (e.g. embedded static musl bytes or explicit host/guest path).
@@ -295,6 +327,9 @@ impl NativeWslManager {
     }
 
     fn close_all_pipes(&mut self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.in_flight_discovery = None;
+        self.in_flight_opens.clear();
         let mut drained = std::mem::take(&mut self.pipes);
         for (_, mut pipe) in drained.drain() {
             pipe.shutdown();
@@ -303,6 +338,83 @@ impl NativeWslManager {
         self.last_distro_refresh = None;
         self.spawn_backoff.clear();
         self.last_error = None;
+    }
+
+    fn drain_in_flight_workers(&mut self) -> Option<WslHostStatus> {
+        let current_epoch = self.epoch.load(Ordering::Acquire);
+
+        if let Some((task_epoch, rx)) = self.in_flight_discovery.take() {
+            match rx.try_recv() {
+                Ok(result) => {
+                    if task_epoch == current_epoch {
+                        match result {
+                            Ok(distros) => {
+                                self.wsl_unavailable = false;
+                                self.reconcile_distros(distros);
+                            }
+                            Err(BackendDiscoveryError::Unavailable) => {
+                                self.close_all_pipes();
+                                self.last_distro_refresh = Some(Instant::now());
+                                self.wsl_unavailable = true;
+                                return Some(WslHostStatus::Unavailable);
+                            }
+                            Err(BackendDiscoveryError::Other(message)) => {
+                                self.last_error = Some(message.clone());
+                                if self.running_distros.is_empty() {
+                                    return Some(WslHostStatus::Error { message });
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) => {
+                    self.in_flight_discovery = Some((task_epoch, rx));
+                }
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+
+        let keys: Vec<String> = self.in_flight_opens.keys().cloned().collect();
+        let now = Instant::now();
+        for distro in keys {
+            let Some(inflight) = self.in_flight_opens.remove(&distro) else {
+                continue;
+            };
+            match inflight.rx.try_recv() {
+                Ok(result) => {
+                    let still_active = inflight.epoch == self.epoch.load(Ordering::Acquire)
+                        && self.running_distros.iter().any(|d| d == &distro);
+                    match result {
+                        Ok(pipe) if still_active => {
+                            self.pipes.insert(distro.clone(), pipe);
+                            self.spawn_backoff.remove(&distro);
+                            if self
+                                .running_distros
+                                .iter()
+                                .all(|d| self.pipes.contains_key(d))
+                            {
+                                self.last_error = None;
+                            }
+                        }
+                        Ok(mut pipe) => {
+                            pipe.shutdown();
+                        }
+                        Err(err) if still_active => {
+                            self.last_error = Some(err.to_string());
+                            self.spawn_backoff
+                                .insert(distro, now + PIPE_RESPAWN_BACKOFF);
+                        }
+                        Err(_) => {}
+                    }
+                }
+                Err(TryRecvError::Empty) => {
+                    self.in_flight_opens.insert(distro, inflight);
+                }
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+
+        None
     }
 
     fn reap_dead_pipes(&mut self) {
@@ -341,15 +453,17 @@ impl NativeWslManager {
             }
         }
 
-        // Clear respawn backoff for any distro that stopped (so it attaches immediately if restarted).
+        // Clear respawn backoff and pending async opens for any distro that stopped.
         self.spawn_backoff
+            .retain(|d, _| active_set.contains(d.as_str()));
+        self.in_flight_opens
             .retain(|d, _| active_set.contains(d.as_str()));
 
         let now = Instant::now();
         let mut last_err: Option<String> = None;
 
         for distro in &discovered {
-            if self.pipes.contains_key(distro) {
+            if self.pipes.contains_key(distro) || self.in_flight_opens.contains_key(distro) {
                 continue;
             }
             if let Some(&retry_at) = self.spawn_backoff.get(distro) {
@@ -358,26 +472,75 @@ impl NativeWslManager {
                 }
             }
 
-            match self.backend.open_pipe(
-                distro,
-                self.binary_source.as_ref(),
-                &self.remote_agent_path,
-                self.config.poll_interval_ms,
-            ) {
-                Ok(pipe) => {
-                    self.pipes.insert(distro.clone(), pipe);
-                    self.spawn_backoff.remove(distro);
+            if self.async_io {
+                let (tx, rx) = bounded(1);
+                let backend = Arc::clone(&self.backend);
+                let distro_name = distro.clone();
+                let binary_source = self.binary_source.clone();
+                let remote_agent_path = self.remote_agent_path.clone();
+                let interval_ms = self.config.poll_interval_ms;
+                let epoch_ref = Arc::clone(&self.epoch);
+                let task_epoch = self.epoch.load(Ordering::Acquire);
+
+                if thread::Builder::new()
+                    .name(format!("wsl-stage-{distro_name}"))
+                    .spawn(move || {
+                        let res = backend.open_pipe(
+                            &distro_name,
+                            binary_source.as_ref(),
+                            &remote_agent_path,
+                            interval_ms,
+                        );
+                        if epoch_ref.load(Ordering::Acquire) != task_epoch {
+                            if let Ok(mut pipe) = res {
+                                pipe.shutdown();
+                            }
+                            return;
+                        }
+                        if let Err(crossbeam_channel::SendError(Ok(mut pipe))) = tx.send(res) {
+                            pipe.shutdown();
+                        }
+                    })
+                    .is_ok()
+                {
+                    self.in_flight_opens.insert(
+                        distro.clone(),
+                        InFlightOpen {
+                            epoch: task_epoch,
+                            rx,
+                        },
+                    );
                 }
-                Err(err) => {
-                    last_err = Some(err.to_string());
-                    self.spawn_backoff
-                        .insert(distro.clone(), now + PIPE_RESPAWN_BACKOFF);
+            } else {
+                match self.backend.open_pipe(
+                    distro,
+                    self.binary_source.as_ref(),
+                    &self.remote_agent_path,
+                    self.config.poll_interval_ms,
+                ) {
+                    Ok(pipe) => {
+                        self.pipes.insert(distro.clone(), pipe);
+                        self.spawn_backoff.remove(distro);
+                    }
+                    Err(err) => {
+                        last_err = Some(err.to_string());
+                        self.spawn_backoff
+                            .insert(distro.clone(), now + PIPE_RESPAWN_BACKOFF);
+                    }
                 }
             }
         }
 
         self.running_distros = discovered;
-        self.last_error = last_err;
+        if let Some(err) = last_err {
+            self.last_error = Some(err);
+        } else if self
+            .running_distros
+            .iter()
+            .all(|d| self.pipes.contains_key(d))
+        {
+            self.last_error = None;
+        }
     }
 
     fn collect_cached_snapshots(&self) -> Vec<WslDistroSnapshot> {
@@ -416,31 +579,55 @@ impl WslManager for NativeWslManager {
 
         self.reap_dead_pipes();
 
+        if let Some(early_status) = self.drain_in_flight_workers() {
+            let snapshots = self.collect_cached_snapshots();
+            return (early_status, snapshots);
+        }
+
         let now = Instant::now();
         let should_refresh = self
             .last_distro_refresh
             .is_none_or(|t| now.duration_since(t) >= self.distro_refresh_interval);
 
         if should_refresh {
-            self.last_distro_refresh = Some(now);
-            match self.backend.list_running_distros() {
-                Ok(distros) => {
-                    self.wsl_unavailable = false;
-                    self.reconcile_distros(distros);
-                }
-                Err(BackendDiscoveryError::Unavailable) => {
-                    self.close_all_pipes();
-                    // Preserve refresh timestamp so missing `wsl.exe` stays throttled to
-                    // `distro_refresh_interval` instead of retrying on every poll tick.
+            if self.async_io {
+                if self.in_flight_discovery.is_none() {
                     self.last_distro_refresh = Some(now);
-                    self.wsl_unavailable = true;
-                    return (WslHostStatus::Unavailable, Vec::new());
+                    let (tx, rx) = bounded(1);
+                    let backend = Arc::clone(&self.backend);
+                    let task_epoch = self.epoch.load(Ordering::Acquire);
+                    if thread::Builder::new()
+                        .name("wsl-distro-discovery".to_string())
+                        .spawn(move || {
+                            let res = backend.list_running_distros();
+                            let _ = tx.send(res);
+                        })
+                        .is_ok()
+                    {
+                        self.in_flight_discovery = Some((task_epoch, rx));
+                    }
                 }
-                Err(BackendDiscoveryError::Other(message)) => {
-                    self.last_error = Some(message.clone());
-                    let snapshots = self.collect_cached_snapshots();
-                    if self.running_distros.is_empty() {
-                        return (WslHostStatus::Error { message }, snapshots);
+            } else {
+                self.last_distro_refresh = Some(now);
+                match self.backend.list_running_distros() {
+                    Ok(distros) => {
+                        self.wsl_unavailable = false;
+                        self.reconcile_distros(distros);
+                    }
+                    Err(BackendDiscoveryError::Unavailable) => {
+                        self.close_all_pipes();
+                        // Preserve refresh timestamp so missing `wsl.exe` stays throttled to
+                        // `distro_refresh_interval` instead of retrying on every poll tick.
+                        self.last_distro_refresh = Some(now);
+                        self.wsl_unavailable = true;
+                        return (WslHostStatus::Unavailable, Vec::new());
+                    }
+                    Err(BackendDiscoveryError::Other(message)) => {
+                        self.last_error = Some(message.clone());
+                        let snapshots = self.collect_cached_snapshots();
+                        if self.running_distros.is_empty() {
+                            return (WslHostStatus::Error { message }, snapshots);
+                        }
                     }
                 }
             }
@@ -452,7 +639,10 @@ impl WslManager for NativeWslManager {
 
         let snapshots = self.collect_cached_snapshots();
         if let Some(message) = &self.last_error {
-            if self.pipes.is_empty() && !self.running_distros.is_empty() {
+            if self.pipes.is_empty()
+                && !self.running_distros.is_empty()
+                && self.in_flight_opens.is_empty()
+            {
                 return (
                     WslHostStatus::Error {
                         message: message.clone(),
@@ -522,6 +712,32 @@ impl WslManager for NativeWslManager {
 
     fn shutdown(&mut self) {
         self.close_all_pipes();
+    }
+
+    fn on_park(&mut self) {
+        // Release every persistent `wsl.exe` pipe/thread while hidden in the tray; the next poll
+        // re-discovers running distros and re-attaches seamlessly.
+        self.close_all_pipes();
+    }
+
+    fn ensure_distro_pipe_for_action(&mut self, distro: &str, host_processes: &[ProcessInfo]) {
+        if self.pipes.contains_key(distro) || !host_processes.iter().any(is_wsl_vm_process) {
+            return;
+        }
+        if let Some(inflight) = self.in_flight_opens.remove(distro) {
+            if let Ok(Ok(pipe)) = inflight.rx.recv_timeout(Duration::from_secs(3)) {
+                self.pipes.insert(distro.to_string(), pipe);
+                return;
+            }
+        }
+        if let Ok(pipe) = self.backend.open_pipe(
+            distro,
+            self.binary_source.as_ref(),
+            &self.remote_agent_path,
+            self.config.poll_interval_ms,
+        ) {
+            self.pipes.insert(distro.to_string(), pipe);
+        }
     }
 }
 
@@ -623,6 +839,7 @@ mod tests {
         shutdown_calls: Arc<AtomicUsize>,
         commands_by_distro: CommandLogMap,
         pipe_alive_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+        delay: Duration,
     }
 
     impl MockBackend {
@@ -637,12 +854,21 @@ mod tests {
                 shutdown_calls: Arc::new(AtomicUsize::new(0)),
                 commands_by_distro: Arc::new(Mutex::new(HashMap::new())),
                 pipe_alive_flags: Arc::new(Mutex::new(HashMap::new())),
+                delay: Duration::ZERO,
             }
+        }
+
+        fn with_delay(mut self, delay: Duration) -> Self {
+            self.delay = delay;
+            self
         }
     }
 
     impl WslHostBackend for MockBackend {
-        fn list_running_distros(&mut self) -> Result<Vec<String>, BackendDiscoveryError> {
+        fn list_running_distros(&self) -> Result<Vec<String>, BackendDiscoveryError> {
+            if !self.delay.is_zero() {
+                thread::sleep(self.delay);
+            }
             self.list_calls.fetch_add(1, Ordering::SeqCst);
             let guard = self.distros_to_return.lock().unwrap();
             match &*guard {
@@ -653,12 +879,15 @@ mod tests {
         }
 
         fn open_pipe(
-            &mut self,
+            &self,
             distro: &str,
             _binary_source: Option<&AgentBinarySource>,
             _remote_agent_path: &str,
             _poll_interval_ms: u64,
         ) -> Result<Box<dyn DistroChannel>, CoreError> {
+            if !self.delay.is_zero() {
+                thread::sleep(self.delay);
+            }
             self.open_calls.fetch_add(1, Ordering::SeqCst);
             let alive = Arc::new(AtomicBool::new(true));
             let cmds = Arc::new(Mutex::new(Vec::new()));
@@ -859,5 +1088,62 @@ mod tests {
             calls_after_unavailable,
             "Unavailable state must respect distro_refresh_interval throttling"
         );
+    }
+
+    #[test]
+    fn reap_dead_pipe_error_survives_same_tick_reconcile_distros() {
+        let backend = MockBackend::new(vec!["Debian"]);
+        let alive_map = Arc::clone(&backend.pipe_alive_flags);
+
+        let mut mgr = NativeWslManager::with_backend(WslConfig::default(), None, Box::new(backend))
+            .with_distro_refresh_interval(Duration::ZERO);
+        let with_vm = vec![make_host_proc("vmmemWSL")];
+
+        let _ = mgr.poll(&with_vm);
+        assert_eq!(mgr.active_pipe_count(), 1);
+
+        alive_map.lock().unwrap()["Debian"].store(false, Ordering::Release);
+        let (status, _) = mgr.poll(&with_vm);
+        match status {
+            WslHostStatus::Error { message } => {
+                assert!(
+                    message.contains("Debian") && message.contains("not found"),
+                    "same-tick reconcile_distros must preserve dead-pipe error, got: {message}"
+                );
+            }
+            other => panic!("expected Error status when pipe died on refresh tick, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn async_io_poll_never_blocks_and_on_park_cleans_up_late_pipes() {
+        let backend = MockBackend::new(vec!["Ubuntu-24.04"]).with_delay(Duration::from_millis(120));
+        let shutdown_calls = Arc::clone(&backend.shutdown_calls);
+
+        let mut mgr = NativeWslManager::with_backend(WslConfig::default(), None, Box::new(backend))
+            .with_distro_refresh_interval(Duration::from_secs(60))
+            .with_async_io(true);
+        let with_vm = vec![make_host_proc("vmmemWSL")];
+
+        let start = Instant::now();
+        let (st1, _) = mgr.poll(&with_vm);
+        assert!(
+            start.elapsed() < Duration::from_millis(60),
+            "async poll must return immediately instead of waiting on 120ms backend calls"
+        );
+        assert!(matches!(st1, WslHostStatus::Active { .. }));
+
+        // Wait for async discovery to complete -> poll kicks off async open_pipe (also non-blocking).
+        thread::sleep(Duration::from_millis(150));
+        let start_open = Instant::now();
+        let _ = mgr.poll(&with_vm);
+        assert!(start_open.elapsed() < Duration::from_millis(60));
+
+        // Park while open_pipe is still running: late pipe must be shut down instead of leaking.
+        mgr.on_park();
+        thread::sleep(Duration::from_millis(160));
+        let _ = mgr.poll(&[make_host_proc("Code.exe")]);
+        assert_eq!(mgr.active_pipe_count(), 0);
+        assert_eq!(shutdown_calls.load(Ordering::SeqCst), 1);
     }
 }

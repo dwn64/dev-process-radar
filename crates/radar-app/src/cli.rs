@@ -11,9 +11,6 @@ pub const DEFAULT_INTERVAL_MS: u64 = 1_500;
 pub const MIN_INTERVAL_MS: u64 = 500;
 /// Maximum allowed polling interval in milliseconds.
 pub const MAX_INTERVAL_MS: u64 = 10_000;
-/// Default global toggle hotkey combo.
-#[allow(dead_code)]
-pub const DEFAULT_HOTKEY: &str = "Alt+Space";
 
 /// Platform-independent key codes supported by `--hotkey`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -143,7 +140,7 @@ impl HotkeyKey {
     }
 }
 
-/// Parsed global hotkey specification (e.g. `Alt+Space`, `Ctrl+Shift+Space`, `Alt+Shift+P`).
+/// Parsed global hotkey specification (e.g. `Ctrl+Alt+Shift+P`, `Ctrl+Shift+Space`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HotkeySpec {
     pub ctrl: bool,
@@ -151,18 +148,6 @@ pub struct HotkeySpec {
     pub shift: bool,
     pub meta: bool,
     pub key: HotkeyKey,
-}
-
-impl Default for HotkeySpec {
-    fn default() -> Self {
-        Self {
-            ctrl: false,
-            alt: true,
-            shift: false,
-            meta: false,
-            key: HotkeyKey::Space,
-        }
-    }
 }
 
 impl HotkeySpec {
@@ -256,11 +241,13 @@ impl fmt::Display for HotkeySpec {
 pub struct CliOptions {
     pub demo: bool,
     pub start_hidden: bool,
-    pub hotkey: HotkeySpec,
+    /// Optional global toggle hotkey (disabled by default so Radar never hijacks OS/launcher chords).
+    pub hotkey: Option<HotkeySpec>,
     pub interval_ms: u64,
     pub initial_tab: UiTab,
     pub dark_mode: bool,
     pub show_system: bool,
+    pub sidebar_collapsed: bool,
     pub select_first: bool,
     pub initial_view: ViewMode,
     pub wsl_stopped: bool,
@@ -274,11 +261,12 @@ impl Default for CliOptions {
         Self {
             demo: false,
             start_hidden: false,
-            hotkey: HotkeySpec::default(),
+            hotkey: None,
             interval_ms: DEFAULT_INTERVAL_MS,
             initial_tab: UiTab::Processes,
             dark_mode: true,
             show_system: false,
+            sidebar_collapsed: false,
             select_first: false,
             initial_view: ViewMode::FlatList,
             wsl_stopped: false,
@@ -338,6 +326,10 @@ impl CliOptions {
                     reject_inline_value(flag, &inline_val)?;
                     opts.show_system = true;
                 }
+                "--sidebar-collapsed" => {
+                    reject_inline_value(flag, &inline_val)?;
+                    opts.sidebar_collapsed = true;
+                }
                 "--select-first" => {
                     reject_inline_value(flag, &inline_val)?;
                     opts.select_first = true;
@@ -348,7 +340,11 @@ impl CliOptions {
                 }
                 "--hotkey" => {
                     let val = take_value(flag)?;
-                    opts.hotkey = HotkeySpec::parse(&val)?;
+                    opts.hotkey = parse_optional_hotkey(&val)?;
+                }
+                "--no-hotkey" => {
+                    reject_inline_value(flag, &inline_val)?;
+                    opts.hotkey = None;
                 }
                 "--interval-ms" => {
                     let val = take_value(flag)?;
@@ -402,19 +398,29 @@ USAGE:
 OPTIONS:
     --demo                     Use interactive demo data (auto-enabled on non-Windows hosts)
     --start-hidden             Start minimized/hidden in the Windows system tray
-    --hotkey <COMBO>           Global toggle shortcut (default: Alt+Space)
-                               Examples: Alt+Space, Ctrl+Shift+Space, Alt+Shift+P, Ctrl+Alt+R
+    --hotkey <COMBO|none>      Optional global toggle shortcut (disabled by default to avoid
+                               OS/launcher keybinding conflicts; examples: Ctrl+Alt+Shift+P,
+                               Ctrl+Shift+Space, or 'none' to disable)
+    --no-hotkey                Explicitly disable global toggle hotkey registration
     --interval-ms <MS>         Background polling interval in ms (default: 1500, range: 500..=10000)
     --tab <processes|ports|wsl>
                                Initial active tab (default: processes)
     --theme <dark|light>       Initial color theme (default: dark)
-    --view <flat|tree>         Initial Processes tab layout (default: flat)
+    --view <flat|cards|tree>   Initial Processes/Ports layout (default: flat)
     --show-system              Start with Smart System Filter disabled (show OS processes)
+    --sidebar-collapsed        Start with the left filter sidebar collapsed
     --select-first             Auto-select the first visible process to open the inspector
     --query <TEXT>             Pre-populate the search bar query
     --wsl-stopped              Simulate WSL stopped / zero-wake state in demo mode
     --screenshot <PATH.PNG>    Render settled UI frame to PNG and exit cleanly
     -h, --help                 Print this help message"
+    }
+}
+
+fn parse_optional_hotkey(raw: &str) -> Result<Option<HotkeySpec>, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" | "disable" | "disabled" => Ok(None),
+        _ => HotkeySpec::parse(raw).map(Some),
     }
 }
 
@@ -450,10 +456,11 @@ fn parse_theme(raw: &str) -> Result<bool, String> {
 
 fn parse_view(raw: &str) -> Result<ViewMode, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "flat" | "list" => Ok(ViewMode::FlatList),
+        "flat" | "list" | "strip" => Ok(ViewMode::FlatList),
+        "cards" | "card" => Ok(ViewMode::Cards),
         "tree" => Ok(ViewMode::ProcessTree),
         _ => Err(format!(
-            "invalid --view value '{raw}': expected flat or tree"
+            "invalid --view value '{raw}': expected flat, cards, or tree"
         )),
     }
 }
@@ -467,12 +474,12 @@ mod tests {
         let opts = CliOptions::parse_args(Vec::<&str>::new()).expect("default parse");
         assert!(!opts.demo);
         assert!(!opts.start_hidden);
-        assert_eq!(opts.hotkey, HotkeySpec::default());
-        assert_eq!(opts.hotkey.display_label(), DEFAULT_HOTKEY);
+        assert!(opts.hotkey.is_none());
         assert_eq!(opts.interval_ms, DEFAULT_INTERVAL_MS);
         assert_eq!(opts.initial_tab, UiTab::Processes);
         assert!(opts.dark_mode);
         assert!(!opts.show_system);
+        assert!(!opts.sidebar_collapsed);
         assert!(!opts.select_first);
         assert_eq!(opts.initial_view, ViewMode::FlatList);
         assert!(!opts.wsl_stopped);
@@ -493,6 +500,7 @@ mod tests {
             "ports",
             "--theme=light",
             "--show-system",
+            "--sidebar-collapsed",
             "--select-first",
             "--view",
             "tree",
@@ -505,13 +513,15 @@ mod tests {
 
         assert!(opts.demo);
         assert!(opts.start_hidden);
-        assert_eq!(opts.hotkey.display_label(), "Ctrl+Shift+Space");
-        assert!(opts.hotkey.ctrl && opts.hotkey.shift && !opts.hotkey.alt);
-        assert_eq!(opts.hotkey.key, HotkeyKey::Space);
+        let hk = opts.hotkey.expect("hotkey parsed");
+        assert_eq!(hk.display_label(), "Ctrl+Shift+Space");
+        assert!(hk.ctrl && hk.shift && !hk.alt);
+        assert_eq!(hk.key, HotkeyKey::Space);
         assert_eq!(opts.interval_ms, MIN_INTERVAL_MS);
         assert_eq!(opts.initial_tab, UiTab::Ports);
         assert!(!opts.dark_mode);
         assert!(opts.show_system);
+        assert!(opts.sidebar_collapsed);
         assert!(opts.select_first);
         assert_eq!(opts.initial_view, ViewMode::ProcessTree);
         assert!(opts.wsl_stopped);
@@ -554,7 +564,36 @@ mod tests {
     }
 
     #[test]
+    fn parses_hotkey_disable_and_override_flags() {
+        for off in ["none", "off", "DISABLE", "disabled"] {
+            let opts = CliOptions::parse_args(["--hotkey", off]).expect("disable hotkey");
+            assert!(opts.hotkey.is_none(), "expected None for {off}");
+        }
+
+        let no_hk = CliOptions::parse_args(["--no-hotkey"]).expect("--no-hotkey");
+        assert!(no_hk.hotkey.is_none());
+
+        let reenabled = CliOptions::parse_args(["--no-hotkey", "--hotkey=Ctrl+Alt+Shift+P"])
+            .expect("override --no-hotkey");
+        assert_eq!(
+            reenabled.hotkey.expect("re-enabled hotkey").display_label(),
+            "Ctrl+Alt+Shift+P"
+        );
+
+        let cleared = CliOptions::parse_args(["--hotkey", "Ctrl+Shift+Space", "--no-hotkey"])
+            .expect("--no-hotkey clears prior --hotkey");
+        assert!(cleared.hotkey.is_none());
+
+        assert!(CliOptions::parse_args(["--no-hotkey=true"]).is_err());
+    }
+
+    #[test]
     fn rejects_invalid_cli_flags() {
+        let cards = CliOptions::parse_args(["--view", "cards"]).expect("parse cards view");
+        assert_eq!(cards.initial_view, ViewMode::Cards);
+        let strip = CliOptions::parse_args(["--view", "strip"]).expect("parse strip alias");
+        assert_eq!(strip.initial_view, ViewMode::FlatList);
+
         assert!(CliOptions::parse_args(["--unknown-flag"]).is_err());
         assert!(CliOptions::parse_args(["--tab", "invalid"]).is_err());
         assert!(CliOptions::parse_args(["--theme", "sepia"]).is_err());
@@ -562,5 +601,6 @@ mod tests {
         assert!(CliOptions::parse_args(["--interval-ms", "abc"]).is_err());
         assert!(CliOptions::parse_args(["--screenshot"]).is_err());
         assert!(CliOptions::parse_args(["--demo=true"]).is_err());
+        assert!(CliOptions::parse_args(["--sidebar-collapsed=true"]).is_err());
     }
 }

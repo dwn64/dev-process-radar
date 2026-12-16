@@ -1,432 +1,310 @@
-//! System tray icon, context menu, and global toggle hotkey lifecycle for **Dev Process Radar**.
-//!
-//! - On Windows (`#[cfg(target_os = "windows")]`), creates a native notification-area icon via
-//!   `tray-icon` with our procedural 32×32 radar icon, context menu (`Show / Hide Radar`,
-//!   `Refresh Now`, separator, `Quit`), and global toggle shortcut via `global-hotkey`.
-//! - Uses `set_event_handler` callbacks so toggling visibility or quitting wakes `egui`/`winit`
-//!   and the background collector thread immediately even while the window is hidden.
-//! - On non-Windows hosts (Linux preview / CI), compiles as a lightweight no-op stub with the
-//!   same public API.
+//! Cross-platform helpers for translating configured hotkeys to Win32 virtual keys
+//! and building zero-easing instant mouse wheel bursts for `egui`.
 
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use crate::cli::HotkeyKey;
 
-use crossbeam_channel::{unbounded, Receiver, Sender};
+/// Vertical/horizontal point delta applied per standard Win32 mouse wheel detent (120 units).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub const WHEEL_NOTCH_PT: f32 = 72.0;
 
-use crate::cli::HotkeySpec;
-use crate::collector_loop::CollectorCommand;
+// Strictly below egui's 8.0pt smooth-scroll threshold so every wheel event moves immediately
+// in a single frame with zero exponential smoothing frames.
+const MAX_INSTANT_WHEEL_CHUNK_PT: f32 = 7.5;
+const MAX_WHEEL_CHUNKS: usize = 256;
+const MAX_SINGLE_WHEEL_BURST_PT: f32 = 864.0; // <= 116 sub-8pt chunks, preserving invariant
+const MAX_QUEUED_WHEEL_EVENTS: usize = 1024;
 
-/// Events delivered from the OS tray / global hotkey layer to the `eframe` UI loop.
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShellEvent {
-    ShowWindow,
-    HideWindow,
-    RefreshNow,
-    Quit,
+/// Split a mouse wheel delta into sub-8pt `MouseWheelUnit::Point` events in the same frame so
+/// `egui` applies the entire scroll offset immediately without smooth-scroll easing.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn push_instant_wheel_events(
+    events: &mut Vec<egui::Event>,
+    delta: egui::Vec2,
+    modifiers: egui::Modifiers,
+) {
+    if !delta.x.is_finite() || !delta.y.is_finite() {
+        return;
+    }
+    let len = delta.length();
+    if !len.is_finite() || len <= f32::EPSILON {
+        return;
+    }
+    let clamped = if len > MAX_SINGLE_WHEEL_BURST_PT {
+        delta * (MAX_SINGLE_WHEEL_BURST_PT / len)
+    } else {
+        delta
+    };
+    let clamped_len = clamped.length();
+    let steps = ((clamped_len / MAX_INSTANT_WHEEL_CHUNK_PT).ceil() as usize).clamp(1, MAX_WHEEL_CHUNKS);
+    let remaining_cap = MAX_QUEUED_WHEEL_EVENTS.saturating_sub(events.len());
+    if remaining_cap == 0 {
+        return;
+    }
+    let steps = steps.min(remaining_cap);
+    let chunk = clamped / steps as f32;
+    if !chunk.x.is_finite() || !chunk.y.is_finite() || chunk.length() >= 8.0 {
+        return;
+    }
+    events.reserve(steps);
+    for _ in 0..steps {
+        events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: chunk,
+            modifiers,
+        });
+    }
 }
 
-/// Result of initializing the tray icon & global hotkey subsystem.
-pub struct TrayInitOutcome {
-    pub runtime: TrayRuntime,
-    /// Non-fatal startup warnings (e.g. another app already owns `Alt+Space`), surfaced as UI toasts.
-    pub warnings: Vec<String>,
+/// Safely clamp an initial window width or height against a monitor work area without ever
+/// triggering `clamp(min > max)` panics on compact or high-DPI screens (e.g. 1366x768@125%).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn clamp_initial_window_size(desired: i32, min_size: i32, work_size: i32) -> i32 {
+    let work = work_size.max(1);
+    let eff_min = min_size.max(1).min(work);
+    let margin = (work - 32).max(work / 2).max(1);
+    let upper = margin.max(eff_min).min(work);
+    desired.clamp(eff_min, upper)
 }
 
-/// Platform tray & global hotkey runtime handle (must remain alive for the app's lifetime).
-pub struct TrayRuntime {
-    shell_rx: Receiver<ShellEvent>,
-    tray_active: bool,
-    #[cfg(target_os = "windows")]
-    _tray_icon: Option<tray_icon::TrayIcon>,
-    #[cfg(target_os = "windows")]
-    hotkey_manager: Option<global_hotkey::GlobalHotKeyManager>,
-    #[cfg(target_os = "windows")]
-    registered_hotkey: Option<global_hotkey::hotkey::HotKey>,
+/// Return the Win32 virtual-key code for a configured hotkey key.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn virtual_key(key: HotkeyKey) -> u32 {
+    match key {
+        HotkeyKey::Space => 0x20,
+        HotkeyKey::Letter(c) => c.to_ascii_uppercase() as u32,
+        HotkeyKey::Digit(d) => b'0' as u32 + u32::from(d.min(9)),
+        HotkeyKey::Function(n) => 0x70 + u32::from(n.saturating_sub(1).min(23)),
+        HotkeyKey::Tab => 0x09,
+        HotkeyKey::Enter => 0x0D,
+        HotkeyKey::Escape => 0x1B,
+        HotkeyKey::Backquote => 0xC0,
+        HotkeyKey::Minus => 0xBD,
+        HotkeyKey::Equal => 0xBB,
+        HotkeyKey::BracketLeft => 0xDB,
+        HotkeyKey::BracketRight => 0xDD,
+        HotkeyKey::Backslash => 0xDC,
+        HotkeyKey::Semicolon => 0xBA,
+        HotkeyKey::Quote => 0xDE,
+        HotkeyKey::Comma => 0xBC,
+        HotkeyKey::Period => 0xBE,
+        HotkeyKey::Slash => 0xBF,
+        HotkeyKey::ArrowUp => 0x26,
+        HotkeyKey::ArrowDown => 0x28,
+        HotkeyKey::ArrowLeft => 0x25,
+        HotkeyKey::ArrowRight => 0x27,
+        HotkeyKey::Home => 0x24,
+        HotkeyKey::End => 0x23,
+        HotkeyKey::PageUp => 0x21,
+        HotkeyKey::PageDown => 0x22,
+        HotkeyKey::Insert => 0x2D,
+        HotkeyKey::Delete => 0x2E,
+    }
 }
 
-impl TrayRuntime {
-    /// Initialize the platform tray icon and global hotkey listener.
-    ///
-    /// Pass `enabled = false` in automated headless/screenshot modes so no OS tray icon or
-    /// global shortcut is registered.
-    pub fn init(
-        ctx: &egui::Context,
-        hotkey: HotkeySpec,
-        window_visible: Arc<AtomicBool>,
-        quit_requested: Arc<AtomicBool>,
-        collector_tx: Sender<CollectorCommand>,
-        enabled: bool,
-    ) -> TrayInitOutcome {
-        #[cfg(target_os = "windows")]
-        {
-            if enabled {
-                return init_windows(ctx, hotkey, window_visible, quit_requested, collector_tx);
-            }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn instant_wheel_burst_moves_scroll_area_without_follow_up_animation_frames() {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|s| {
+            s.animation_time = 0.0;
+            s.scroll_animation = egui::style::ScrollAnimation::none();
+            s.spacing.scroll = egui::style::ScrollStyle::solid();
+        });
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(320.0, 240.0));
+
+        // Warm up layout + pointer hover state across two frames so scroll offset is settled.
+        for (idx, t) in [0.0, 0.016].iter().enumerate() {
+            let warm_events = if idx == 0 {
+                vec![egui::Event::PointerMoved(egui::Pos2::new(120.0, 120.0))]
+            } else {
+                Vec::new()
+            };
+            let warm_raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(*t),
+                events: warm_events,
+                ..Default::default()
+            };
+            let _ = ctx.run(warm_raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .animated(false)
+                        .show(ui, |ui| {
+                            for i in 0..80 {
+                                ui.label(format!("Row {i}"));
+                            }
+                        });
+                });
+            });
         }
 
-        #[cfg(not(target_os = "windows"))]
-        let _ = (ctx, hotkey, window_visible, quit_requested, collector_tx, enabled);
-
-        let (_tx, shell_rx) = unbounded();
-        TrayInitOutcome {
-            runtime: Self {
-                shell_rx,
-                tray_active: false,
-                #[cfg(target_os = "windows")]
-                _tray_icon: None,
-                #[cfg(target_os = "windows")]
-                hotkey_manager: None,
-                #[cfg(target_os = "windows")]
-                registered_hotkey: None,
-            },
-            warnings: Vec::new(),
-        }
-    }
-
-    /// True if a native system tray icon is active and the window can safely hide to tray on close.
-    pub fn is_tray_active(&self) -> bool {
-        self.tray_active
-    }
-
-    /// Drain all pending shell events queued since the last frame.
-    pub fn drain_events(&self) -> Vec<ShellEvent> {
+        // Frame A: push full wheel detent as sub-8pt chunks; 100% must apply immediately.
         let mut events = Vec::new();
-        while let Ok(evt) = self.shell_rx.try_recv() {
-            events.push(evt);
-        }
-        events
-    }
-}
+        push_instant_wheel_events(
+            &mut events,
+            egui::Vec2::new(0.0, -WHEEL_NOTCH_PT),
+            egui::Modifiers::NONE,
+        );
+        assert!(events.len() > 2);
 
-#[cfg(target_os = "windows")]
-impl Drop for TrayRuntime {
-    fn drop(&mut self) {
-        if let (Some(manager), Some(hotkey)) = (&self.hotkey_manager, self.registered_hotkey) {
-            let _ = manager.unregister(hotkey);
-        }
-        let _ = tray_icon::menu::MenuEvent::set_event_handler(None);
-    }
-}
-
-#[cfg(target_os = "windows")]
-const MENU_ID_TOGGLE: &str = "radar.tray.toggle";
-#[cfg(target_os = "windows")]
-const MENU_ID_REFRESH: &str = "radar.tray.refresh";
-#[cfg(target_os = "windows")]
-const MENU_ID_QUIT: &str = "radar.tray.quit";
-
-/// Fixed GUID so Windows remembers the user's taskbar tray pin preference across launches.
-#[cfg(target_os = "windows")]
-const TRAY_ICON_GUID: u128 = 0xD3F0_94A1_7B2C_4E88_9A15_6F0C_12B4_88E1;
-
-#[cfg(target_os = "windows")]
-#[derive(Clone)]
-struct WindowToggleBridge {
-    ctx: egui::Context,
-    window_visible: Arc<AtomicBool>,
-    quit_requested: Arc<AtomicBool>,
-    collector_tx: Sender<CollectorCommand>,
-    shell_tx: Sender<ShellEvent>,
-}
-
-#[cfg(target_os = "windows")]
-impl WindowToggleBridge {
-    fn show(&self) {
-        use std::sync::atomic::Ordering;
-
-        self.window_visible.store(true, Ordering::Release);
-        let _ = self.collector_tx.send(CollectorCommand::Wake);
-        let _ = self.shell_tx.send(ShellEvent::ShowWindow);
-        self.ctx
-            .send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        self.ctx
-            .send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        self.ctx.request_repaint();
-    }
-
-    fn hide(&self) {
-        use std::sync::atomic::Ordering;
-
-        self.window_visible.store(false, Ordering::Release);
-        let _ = self.collector_tx.send(CollectorCommand::Park);
-        let _ = self.shell_tx.send(ShellEvent::HideWindow);
-        self.ctx
-            .send_viewport_cmd(egui::ViewportCommand::Visible(false));
-    }
-
-    fn toggle(&self) {
-        use std::sync::atomic::Ordering;
-
-        if self.window_visible.load(Ordering::Acquire) {
-            self.hide();
-        } else {
-            self.show();
-        }
-    }
-
-    fn refresh_now(&self) {
-        let _ = self.collector_tx.send(CollectorCommand::RefreshNow);
-        let _ = self.shell_tx.send(ShellEvent::RefreshNow);
-        self.ctx.request_repaint();
-    }
-
-    fn quit(&self) {
-        use std::sync::atomic::Ordering;
-
-        self.quit_requested.store(true, Ordering::Release);
-        let _ = self.collector_tx.send(CollectorCommand::Shutdown);
-        let _ = self.shell_tx.send(ShellEvent::Quit);
-        self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        self.ctx.request_repaint();
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn init_windows(
-    ctx: &egui::Context,
-    hotkey_spec: HotkeySpec,
-    window_visible: Arc<AtomicBool>,
-    quit_requested: Arc<AtomicBool>,
-    collector_tx: Sender<CollectorCommand>,
-) -> TrayInitOutcome {
-    use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-
-    use crate::icon::{generate_radar_icon_rgba, TRAY_ICON_SIZE};
-
-    let (shell_tx, shell_rx) = unbounded();
-    let bridge = WindowToggleBridge {
-        ctx: ctx.clone(),
-        window_visible,
-        quit_requested,
-        collector_tx,
-        shell_tx,
-    };
-
-    let mut warnings = Vec::new();
-
-    // 1. Register tray icon + context menu.
-    let tray_icon = (|| -> Result<tray_icon::TrayIcon, String> {
-        let toggle_label = format!("Show / Hide Radar ({})", hotkey_spec.display_label());
-        let item_toggle = MenuItem::with_id(MENU_ID_TOGGLE, toggle_label, true, None);
-        let item_refresh = MenuItem::with_id(MENU_ID_REFRESH, "Refresh Now", true, None);
-        let separator = PredefinedMenuItem::separator();
-        let item_quit = MenuItem::with_id(MENU_ID_QUIT, "Quit", true, None);
-
-        let menu = Menu::with_items(&[&item_toggle, &item_refresh, &separator, &item_quit])
-            .map_err(|e| format!("failed to build tray menu: {e}"))?;
-
-        let rgba = generate_radar_icon_rgba(TRAY_ICON_SIZE);
-        let icon = Icon::from_rgba(rgba, TRAY_ICON_SIZE, TRAY_ICON_SIZE)
-            .map_err(|e| format!("failed to construct tray RGBA icon: {e}"))?;
-
-        TrayIconBuilder::new()
-            .with_tooltip("Dev Process Radar")
-            .with_icon(icon)
-            .with_menu(Box::new(menu))
-            .with_menu_on_left_click(false)
-            .with_menu_on_right_click(true)
-            .with_guid(TRAY_ICON_GUID)
-            .build()
-            .map_err(|e| format!("failed to register Windows tray icon: {e}"))
-    })();
-
-    let tray_icon = match tray_icon {
-        Ok(icon) => {
-            let click_bridge = bridge.clone();
-            TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-                if let TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                } = event
-                {
-                    click_bridge.toggle();
-                }
-            }));
-
-            let menu_bridge = bridge.clone();
-            let _ = MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
-                match event.id.as_ref() {
-                    MENU_ID_TOGGLE => menu_bridge.toggle(),
-                    MENU_ID_REFRESH => menu_bridge.refresh_now(),
-                    MENU_ID_QUIT => menu_bridge.quit(),
-                    _ => {}
-                }
-            })));
-
-            Some(icon)
-        }
-        Err(err) => {
-            warnings.push(err);
-            None
-        }
-    };
-
-    // 2. Register global toggle hotkey (degrades gracefully if already owned by another app).
-    let (hotkey_manager, registered_hotkey) = match GlobalHotKeyManager::new() {
-        Ok(manager) => {
-            let native_hotkey = to_global_hotkey(hotkey_spec);
-            let expected_id = native_hotkey.id();
-            match manager.register(native_hotkey) {
-                Ok(()) => {
-                    let hk_bridge = bridge;
-                    GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-                        if event.id == expected_id && event.state == HotKeyState::Pressed {
-                            hk_bridge.toggle();
+        let mut raw_scroll = egui::Vec2::ZERO;
+        let mut smooth_scroll = egui::Vec2::ZERO;
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.05),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            ctx.input(|i| {
+                raw_scroll = i.raw_scroll_delta;
+                smooth_scroll = i.smooth_scroll_delta;
+            });
+            egui::CentralPanel::default().show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .animated(false)
+                    .show(ui, |ui| {
+                        for i in 0..80 {
+                            ui.label(format!("Row {i}"));
                         }
-                    }));
-                    (Some(manager), Some(native_hotkey))
-                }
-                Err(err) => {
-                    warnings.push(format!(
-                        "Global hotkey {} is unavailable ({err}); use the tray icon or pass --hotkey Ctrl+Alt+P",
-                        hotkey_spec.display_label()
-                    ));
-                    (Some(manager), None)
-                }
+                    });
+            });
+        });
+
+        assert!(
+            (raw_scroll.y + WHEEL_NOTCH_PT).abs() < 0.01,
+            "expected raw scroll sum = -{WHEEL_NOTCH_PT}, got {:?}",
+            raw_scroll
+        );
+        assert!(
+            (smooth_scroll.y + WHEEL_NOTCH_PT).abs() < 0.01,
+            "expected entire delta applied in smooth_scroll_delta in 1 frame, got {:?}",
+            smooth_scroll
+        );
+
+        // Frame B (idle): verify ZERO leftover exponential smoothing delta.
+        let mut leftover_smooth_b = egui::Vec2::ZERO;
+        let settle_b = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.08),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.input(|i| {
+                    leftover_smooth_b = i.smooth_scroll_delta;
+                });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .animated(false)
+                        .show(ui, |ui| {
+                            for i in 0..80 {
+                                ui.label(format!("Row {i}"));
+                            }
+                        });
+                });
+            },
+        );
+        assert_eq!(
+            leftover_smooth_b,
+            egui::Vec2::ZERO,
+            "expected zero leftover smooth-scroll decay on follow-up frame"
+        );
+        let _ = settle_b;
+
+        // Frame C (idle): after egui's 2-pass `outstanding=1` settle counter drains,
+        // verify zero ongoing animation repaints.
+        let mut leftover_smooth_c = egui::Vec2::ZERO;
+        let settle_out_c = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.11),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.input(|i| {
+                    leftover_smooth_c = i.smooth_scroll_delta;
+                });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .animated(false)
+                        .show(ui, |ui| {
+                            for i in 0..80 {
+                                ui.label(format!("Row {i}"));
+                            }
+                        });
+                });
+            },
+        );
+        assert_eq!(leftover_smooth_c, egui::Vec2::ZERO);
+        let delay = settle_out_c.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert_eq!(
+            delay,
+            Duration::MAX,
+            "expected zero ongoing animation repaints once settled, got repaint_delay={delay:?}"
+        );
+    }
+
+    #[test]
+    fn instant_wheel_handles_extreme_deltas_and_preserves_sub_8pt_chunks() {
+        let mut events = Vec::new();
+        // NaN, INFINITY, and overflowing magnitude (`hypot(1e38, 1e38) == inf`) must be skipped.
+        push_instant_wheel_events(
+            &mut events,
+            egui::Vec2::new(f32::NAN, 10.0),
+            egui::Modifiers::NONE,
+        );
+        push_instant_wheel_events(
+            &mut events,
+            egui::Vec2::new(f32::INFINITY, 0.0),
+            egui::Modifiers::NONE,
+        );
+        push_instant_wheel_events(
+            &mut events,
+            egui::Vec2::new(3e38, 3e38),
+            egui::Modifiers::NONE,
+        );
+        assert!(events.is_empty());
+
+        // Huge finite deltas (1e25 or multi-notch 20_000pt surge) clamp into valid < 8pt chunks.
+        push_instant_wheel_events(
+            &mut events,
+            egui::Vec2::new(1e25, 1e25),
+            egui::Modifiers::NONE,
+        );
+        push_instant_wheel_events(
+            &mut events,
+            egui::Vec2::new(0.0, 20_000.0),
+            egui::Modifiers::NONE,
+        );
+        assert!(!events.is_empty());
+        assert!(events.len() <= MAX_QUEUED_WHEEL_EVENTS);
+        for ev in &events {
+            if let egui::Event::MouseWheel { delta, .. } = ev {
+                assert!(delta.x.is_finite() && delta.y.is_finite());
+                assert!(delta.length() < 8.0);
             }
         }
-        Err(err) => {
-            warnings.push(format!(
-                "Could not initialize global hotkey manager ({err}); tray icon remains available"
-            ));
-            (None, None)
-        }
-    };
-
-    let tray_active = tray_icon.is_some();
-
-    TrayInitOutcome {
-        runtime: TrayRuntime {
-            shell_rx,
-            tray_active,
-            _tray_icon: tray_icon,
-            hotkey_manager,
-            registered_hotkey,
-        },
-        warnings,
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn to_global_hotkey(spec: HotkeySpec) -> global_hotkey::hotkey::HotKey {
-    use global_hotkey::hotkey::{Code, HotKey, Modifiers};
-
-    use crate::cli::HotkeyKey;
-
-    let mut mods = Modifiers::empty();
-    if spec.ctrl {
-        mods |= Modifiers::CONTROL;
-    }
-    if spec.alt {
-        mods |= Modifiers::ALT;
-    }
-    if spec.shift {
-        mods |= Modifiers::SHIFT;
-    }
-    if spec.meta {
-        mods |= Modifiers::META;
     }
 
-    let code = match spec.key {
-        HotkeyKey::Space => Code::Space,
-        HotkeyKey::Letter(c) => match c.to_ascii_uppercase() {
-            'A' => Code::KeyA,
-            'B' => Code::KeyB,
-            'C' => Code::KeyC,
-            'D' => Code::KeyD,
-            'E' => Code::KeyE,
-            'F' => Code::KeyF,
-            'G' => Code::KeyG,
-            'H' => Code::KeyH,
-            'I' => Code::KeyI,
-            'J' => Code::KeyJ,
-            'K' => Code::KeyK,
-            'L' => Code::KeyL,
-            'M' => Code::KeyM,
-            'N' => Code::KeyN,
-            'O' => Code::KeyO,
-            'P' => Code::KeyP,
-            'Q' => Code::KeyQ,
-            'R' => Code::KeyR,
-            'S' => Code::KeyS,
-            'T' => Code::KeyT,
-            'U' => Code::KeyU,
-            'V' => Code::KeyV,
-            'W' => Code::KeyW,
-            'X' => Code::KeyX,
-            'Y' => Code::KeyY,
-            'Z' => Code::KeyZ,
-            _ => Code::Space,
-        },
-        HotkeyKey::Digit(d) => match d {
-            0 => Code::Digit0,
-            1 => Code::Digit1,
-            2 => Code::Digit2,
-            3 => Code::Digit3,
-            4 => Code::Digit4,
-            5 => Code::Digit5,
-            6 => Code::Digit6,
-            7 => Code::Digit7,
-            8 => Code::Digit8,
-            _ => Code::Digit9,
-        },
-        HotkeyKey::Function(n) => match n {
-            1 => Code::F1,
-            2 => Code::F2,
-            3 => Code::F3,
-            4 => Code::F4,
-            5 => Code::F5,
-            6 => Code::F6,
-            7 => Code::F7,
-            8 => Code::F8,
-            9 => Code::F9,
-            10 => Code::F10,
-            11 => Code::F11,
-            12 => Code::F12,
-            13 => Code::F13,
-            14 => Code::F14,
-            15 => Code::F15,
-            16 => Code::F16,
-            17 => Code::F17,
-            18 => Code::F18,
-            19 => Code::F19,
-            20 => Code::F20,
-            21 => Code::F21,
-            22 => Code::F22,
-            23 => Code::F23,
-            _ => Code::F24,
-        },
-        HotkeyKey::Tab => Code::Tab,
-        HotkeyKey::Enter => Code::Enter,
-        HotkeyKey::Escape => Code::Escape,
-        HotkeyKey::Backquote => Code::Backquote,
-        HotkeyKey::Minus => Code::Minus,
-        HotkeyKey::Equal => Code::Equal,
-        HotkeyKey::BracketLeft => Code::BracketLeft,
-        HotkeyKey::BracketRight => Code::BracketRight,
-        HotkeyKey::Backslash => Code::Backslash,
-        HotkeyKey::Semicolon => Code::Semicolon,
-        HotkeyKey::Quote => Code::Quote,
-        HotkeyKey::Comma => Code::Comma,
-        HotkeyKey::Period => Code::Period,
-        HotkeyKey::Slash => Code::Slash,
-        HotkeyKey::ArrowUp => Code::ArrowUp,
-        HotkeyKey::ArrowDown => Code::ArrowDown,
-        HotkeyKey::ArrowLeft => Code::ArrowLeft,
-        HotkeyKey::ArrowRight => Code::ArrowRight,
-        HotkeyKey::Home => Code::Home,
-        HotkeyKey::End => Code::End,
-        HotkeyKey::PageUp => Code::PageUp,
-        HotkeyKey::PageDown => Code::PageDown,
-        HotkeyKey::Insert => Code::Insert,
-        HotkeyKey::Delete => Code::Delete,
-    };
+    #[test]
+    fn clamp_initial_window_size_never_panics_on_compact_or_hidpi_work_areas() {
+        // 1366x768 at 125% DPI (~728px height, min_h=700, desired=1025).
+        let h_125 = clamp_initial_window_size(1025, 700, 728);
+        assert!((700..=728).contains(&h_125));
 
-    let mods_opt = if mods.is_empty() { None } else { Some(mods) };
-    HotKey::new(mods_opt, code)
+        // 800x600 screen where work_size < min_size.
+        let w_800 = clamp_initial_window_size(1240, 900, 800);
+        assert_eq!(w_800, 800);
+
+        // Extreme tiny / degenerate work areas must not panic.
+        assert_eq!(clamp_initial_window_size(1240, 900, 320), 320);
+        assert_eq!(clamp_initial_window_size(1240, 900, 1), 1);
+        assert_eq!(clamp_initial_window_size(1240, 900, 0), 1);
+    }
 }

@@ -244,6 +244,11 @@ impl ProcessIdentity {
         }
         self.start_time_ticks == other_start_time_ticks
     }
+
+    /// Returns `true` if `proc` matches this identity's origin, PID, and (when known) start time.
+    pub fn matches_process(&self, proc: &ProcessInfo) -> bool {
+        self.origin == proc.origin && self.matches_live(proc.pid, proc.start_time_ticks)
+    }
 }
 
 /// Full normalized snapshot of a single Windows or WSL process.
@@ -433,15 +438,18 @@ impl SystemSnapshot {
         }
     }
 
+    /// Zero-allocation iterator over all processes across Windows and active WSL distros.
+    pub fn iter_processes(&self) -> impl Iterator<Item = &ProcessInfo> {
+        self.host_processes.iter().chain(
+            self.wsl_distros
+                .iter()
+                .flat_map(|distro| distro.processes.iter()),
+        )
+    }
+
     /// All processes across the Windows host and all active WSL distros.
     pub fn all_processes(&self) -> Vec<&ProcessInfo> {
-        let wsl_count: usize = self.wsl_distros.iter().map(|d| d.processes.len()).sum();
-        let mut out = Vec::with_capacity(self.host_processes.len() + wsl_count);
-        out.extend(self.host_processes.iter());
-        for distro in &self.wsl_distros {
-            out.extend(distro.processes.iter());
-        }
-        out
+        self.iter_processes().collect()
     }
 
     /// All containers discovered across all active WSL distros.
@@ -456,7 +464,7 @@ impl SystemSnapshot {
     /// All `(process, port)` listening bindings across Windows and WSL.
     pub fn all_listening_ports(&self) -> Vec<(&ProcessInfo, &PortBinding)> {
         let mut out = Vec::new();
-        for proc in self.all_processes() {
+        for proc in self.iter_processes() {
             for port in &proc.ports {
                 out.push((proc, port));
             }
@@ -467,8 +475,7 @@ impl SystemSnapshot {
 
     /// Find all processes (Windows or WSL) bound to a specific port number.
     pub fn find_by_port(&self, port: u16) -> Vec<&ProcessInfo> {
-        self.all_processes()
-            .into_iter()
+        self.iter_processes()
             .filter(|p| p.ports.iter().any(|b| b.port == port))
             .collect()
     }
@@ -485,15 +492,18 @@ impl SystemSnapshot {
         }
     }
 
+    /// Look up a specific process verifying full identity (origin, PID, and `start_time_ticks`).
+    pub fn find_process_identity(&self, identity: &ProcessIdentity) -> Option<&ProcessInfo> {
+        self.find_process(&identity.origin, identity.pid)
+            .filter(|p| identity.matches_live(p.pid, p.start_time_ticks))
+    }
+
     /// Compute summary KPI counts for status bars and headers.
     pub fn summary_stats(&self) -> SnapshotStats {
-        let all = self.all_processes();
-        let mut stats = SnapshotStats {
-            total_processes: all.len(),
-            ..Default::default()
-        };
+        let mut stats = SnapshotStats::default();
 
-        for p in all {
+        for p in self.iter_processes() {
+            stats.total_processes += 1;
             if is_system_noise(p) {
                 stats.hidden_system_processes += 1;
             } else {

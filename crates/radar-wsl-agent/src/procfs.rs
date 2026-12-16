@@ -1,7 +1,8 @@
 //! Linux `/proc` process, CPU/RSS delta, and listening-socket port collector.
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -12,6 +13,22 @@ use radar_core::{PortBinding, ProcessInfo, ProcessOrigin, Protocol, TrustStatus}
 
 /// Linux `PF_KTHREAD` process flag in `/proc/<pid>/stat` field 9 (`flags`).
 const PF_KTHREAD: u64 = 0x0020_0000;
+const MAX_CMDLINE_BYTES: usize = 64 * 1024;
+const MAX_FALLBACK_CMDLINE_BYTES: usize = 512;
+const MAX_TOTAL_CMDLINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PROC_STAT_BYTES: usize = 16 * 1024;
+
+fn read_limited_bytes(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let mut buf = Vec::with_capacity(max_bytes.min(4096));
+    file.take(max_bytes as u64).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn read_limited_to_string(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    let bytes = read_limited_bytes(path, max_bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
 
 /// Parsed numeric and name fields from `/proc/<pid>/stat`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,7 +94,7 @@ pub fn parse_proc_stat(content: &str) -> Option<ProcStat> {
 /// Read `/proc/<pid>/stat` for a single PID (used by both the collector and PID-reuse guards).
 pub fn read_proc_stat(pid: u32) -> Option<ProcStat> {
     let path = format!("/proc/{pid}/stat");
-    let content = fs::read_to_string(path).ok()?;
+    let content = read_limited_to_string(Path::new(&path), MAX_PROC_STAT_BYTES).ok()?;
     parse_proc_stat(&content)
 }
 
@@ -369,6 +386,7 @@ impl ProcCollector {
         };
 
         let origin = ProcessOrigin::Wsl(self.distro.clone());
+        let mut total_cmdline_bytes = 0usize;
 
         for entry in entries.flatten() {
             let file_name = entry.file_name();
@@ -380,16 +398,25 @@ impl ProcCollector {
             }
 
             let proc_dir = entry.path();
-            let Ok(stat_raw) = fs::read_to_string(proc_dir.join("stat")) else {
+            let Ok(stat_raw) = read_limited_to_string(&proc_dir.join("stat"), MAX_PROC_STAT_BYTES)
+            else {
                 continue;
             };
             let Some(stat) = parse_proc_stat(&stat_raw) else {
                 continue;
             };
 
-            let cmdline = fs::read(proc_dir.join("cmdline"))
+            let cmdline_cap = if total_cmdline_bytes < MAX_TOTAL_CMDLINE_BYTES {
+                MAX_CMDLINE_BYTES
+            } else {
+                MAX_FALLBACK_CMDLINE_BYTES
+            };
+            let cmdline = read_limited_bytes(&proc_dir.join("cmdline"), cmdline_cap)
                 .ok()
-                .and_then(|bytes| parse_cmdline_bytes(&bytes));
+                .and_then(|bytes| {
+                    total_cmdline_bytes = total_cmdline_bytes.saturating_add(bytes.len());
+                    parse_cmdline_bytes(&bytes)
+                });
 
             if is_kernel_thread(&stat, cmdline.is_some()) {
                 continue;
@@ -401,7 +428,7 @@ impl ProcCollector {
             let name = choose_process_name(&stat.comm, exe_path.as_deref());
 
             let (memory_bytes, private_bytes) =
-                match fs::read_to_string(proc_dir.join("statm"))
+                match read_limited_to_string(&proc_dir.join("statm"), MAX_PROC_STAT_BYTES)
                     .ok()
                     .and_then(|s| parse_proc_statm(&s))
                 {

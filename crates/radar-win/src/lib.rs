@@ -19,6 +19,7 @@
 //! modules for Linux CI unit testing.
 
 pub mod actions;
+pub mod icons;
 pub mod net;
 pub mod nt_types;
 pub mod trust;
@@ -100,6 +101,13 @@ impl ProcessCollector for WindowsCollector {
             Err(CoreError::Unsupported(
                 "WindowsCollector requires Windows; run with --demo on Linux".into(),
             ))
+        }
+    }
+
+    fn on_park(&mut self) {
+        #[cfg(windows)]
+        {
+            self.inner.on_park();
         }
     }
 }

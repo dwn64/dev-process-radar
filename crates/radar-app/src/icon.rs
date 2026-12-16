@@ -65,6 +65,7 @@ pub fn generate_radar_icon_rgba(size: u32) -> Vec<u8> {
 }
 
 /// Build an [`egui::IconData`] for the application window viewport.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub fn app_window_icon() -> egui::IconData {
     egui::IconData {
         rgba: generate_radar_icon_rgba(WINDOW_ICON_SIZE),

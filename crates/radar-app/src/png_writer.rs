@@ -66,12 +66,17 @@ pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, 
 ///
 /// When `force_opaque` is true, alpha is clamped to `255` so opaque OpenGL framebuffer
 /// captures never suffer from driver-dependent alpha channel quirks.
+#[allow(dead_code)]
 pub fn encode_color_image_png(image: &egui::ColorImage, force_opaque: bool) -> Result<Vec<u8>, String> {
     let width = u32::try_from(image.size[0]).map_err(|_| "screenshot width exceeds u32")?;
     let height = u32::try_from(image.size[1]).map_err(|_| "screenshot height exceeds u32")?;
 
-    if !force_opaque {
-        return encode_rgba_png(width, height, image.as_raw());
+    if !force_opaque && image.pixels.iter().all(|px| px.a() == 255) {
+        let mut rgba = Vec::with_capacity(image.pixels.len() * 4);
+        for px in &image.pixels {
+            rgba.extend_from_slice(&px.to_array());
+        }
+        return encode_rgba_png(width, height, &rgba);
     }
 
     let mut rgba = Vec::with_capacity(image.pixels.len() * 4);
@@ -79,12 +84,13 @@ pub fn encode_color_image_png(image: &egui::ColorImage, force_opaque: bool) -> R
         rgba.push(px.r());
         rgba.push(px.g());
         rgba.push(px.b());
-        rgba.push(255);
+        rgba.push(if force_opaque { 255 } else { px.a() });
     }
     encode_rgba_png(width, height, &rgba)
 }
 
 /// Encode an [`egui::ColorImage`] and write it to `path` (creating parent directories if needed).
+#[allow(dead_code)]
 pub fn write_color_image_png(
     path: &Path,
     image: &egui::ColorImage,

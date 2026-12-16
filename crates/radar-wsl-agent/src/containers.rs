@@ -6,18 +6,21 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 
 use radar_core::{
-    ContainerActionKind, ContainerInfo, ContainerRuntime, ContainerState, PortMapping, Protocol,
+    read_limited_line, ContainerActionKind, ContainerInfo, ContainerRuntime, ContainerState,
+    LineRead, PortMapping, Protocol,
 };
 use serde::Deserialize;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
+const MAX_CHUNK_TRAILER_LINES: usize = 64;
 const LIST_TIMEOUT: Duration = Duration::from_millis(1_500);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(12);
 
@@ -290,6 +293,51 @@ fn extract_engine_error_message(body: &[u8]) -> Option<String> {
 }
 
 #[cfg(unix)]
+struct DeadlineStream<'a> {
+    stream: &'a mut UnixStream,
+    deadline: Instant,
+}
+
+#[cfg(unix)]
+impl<'a> DeadlineStream<'a> {
+    fn remaining(&self) -> io::Result<Duration> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "HTTP request total deadline exceeded",
+                )
+            })
+    }
+}
+
+#[cfg(unix)]
+impl Read for DeadlineStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let rem = self.remaining()?;
+        self.stream.set_read_timeout(Some(rem))?;
+        self.stream.read(buf)
+    }
+}
+
+#[cfg(unix)]
+impl Write for DeadlineStream<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let rem = self.remaining()?;
+        self.stream.set_write_timeout(Some(rem))?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let rem = self.remaining()?;
+        self.stream.set_write_timeout(Some(rem))?;
+        self.stream.flush()
+    }
+}
+
+#[cfg(unix)]
 pub fn unix_http_request(
     socket_path: &Path,
     method: &str,
@@ -297,16 +345,18 @@ pub fn unix_http_request(
     timeout: Duration,
 ) -> io::Result<HttpResponse> {
     let mut stream = UnixStream::connect(socket_path)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(LIST_TIMEOUT))?;
+    let mut bounded = DeadlineStream {
+        stream: &mut stream,
+        deadline: Instant::now() + timeout,
+    };
 
     let request = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nUser-Agent: dev-process-radar/0.1\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
     );
-    stream.write_all(request.as_bytes())?;
-    stream.flush()?;
+    bounded.write_all(request.as_bytes())?;
+    bounded.flush()?;
 
-    read_http_response(&mut stream)
+    read_http_response(&mut bounded)
 }
 
 #[cfg(not(unix))]
@@ -325,6 +375,13 @@ pub fn unix_http_request(
 /// Read and decode an HTTP/1.1 response from any stream, handling both
 /// `Content-Length` and `Transfer-Encoding: chunked` (as well as `204`/`304` and EOF framing).
 pub fn read_http_response<R: Read>(reader: &mut R) -> io::Result<HttpResponse> {
+    read_http_response_with_limit(reader, MAX_BODY_BYTES)
+}
+
+fn read_http_response_with_limit<R: Read>(
+    reader: &mut R,
+    max_body_bytes: usize,
+) -> io::Result<HttpResponse> {
     let mut raw_head = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
 
@@ -381,12 +438,12 @@ pub fn read_http_response<R: Read>(reader: &mut R) -> io::Result<HttpResponse> {
 
     let body = if is_chunked {
         let mut buf_reader = BufReader::new(chained);
-        decode_chunked_reader(&mut buf_reader)?
+        decode_chunked_reader_with_limit(&mut buf_reader, max_body_bytes)?
     } else if let Some(cl_val) = headers.get("content-length") {
         let len: usize = cl_val.parse().map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length header")
         })?;
-        if len > MAX_BODY_BYTES {
+        if len > max_body_bytes {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "HTTP response body exceeded limit",
@@ -397,7 +454,15 @@ pub fn read_http_response<R: Read>(reader: &mut R) -> io::Result<HttpResponse> {
         body
     } else {
         let mut body = Vec::new();
-        chained.take(MAX_BODY_BYTES as u64).read_to_end(&mut body)?;
+        chained
+            .take((max_body_bytes as u64).saturating_add(1))
+            .read_to_end(&mut body)?;
+        if body.len() > max_body_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP response body exceeded limit",
+            ));
+        }
         body
     };
 
@@ -425,21 +490,39 @@ fn parse_status_code(status_line: &str) -> io::Result<u16> {
     })
 }
 
-/// Decode an HTTP/1.1 `Transfer-Encoding: chunked` stream into raw payload bytes.
+#[cfg(test)]
 pub fn decode_chunked_reader<R: BufRead>(reader: &mut R) -> io::Result<Vec<u8>> {
+    decode_chunked_reader_with_limit(reader, MAX_BODY_BYTES)
+}
+
+fn decode_chunked_reader_with_limit<R: BufRead>(
+    reader: &mut R,
+    max_body_bytes: usize,
+) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
-    let mut line = String::new();
+    let mut line_buf = Vec::new();
 
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "unexpected EOF reading chunk size",
-            ));
+        match read_limited_line(reader, &mut line_buf, MAX_CHUNK_LINE_BYTES)? {
+            LineRead::Eof => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading chunk size",
+                ));
+            }
+            LineRead::TooLong => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "chunk size line exceeded limit",
+                ));
+            }
+            LineRead::Line => {}
         }
-        let trimmed = line.trim();
+
+        let line_str = std::str::from_utf8(&line_buf).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 chunk size line")
+        })?;
+        let trimmed = line_str.trim();
         let size_hex = trimmed.split(';').next().unwrap_or("").trim();
         let chunk_size = usize::from_str_radix(size_hex, 16).map_err(|_| {
             io::Error::new(
@@ -449,18 +532,35 @@ pub fn decode_chunked_reader<R: BufRead>(reader: &mut R) -> io::Result<Vec<u8>> 
         })?;
 
         if chunk_size == 0 {
-            // Consume optional trailer headers until terminating CRLF or EOF.
+            // Consume bounded optional trailer headers until terminating CRLF or EOF.
+            let mut trailer_count = 0usize;
             loop {
-                line.clear();
-                let m = reader.read_line(&mut line)?;
-                if m == 0 || line == "\r\n" || line == "\n" {
-                    break;
+                match read_limited_line(reader, &mut line_buf, MAX_CHUNK_LINE_BYTES)? {
+                    LineRead::Eof => break,
+                    LineRead::TooLong => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "chunked trailer header exceeded limit",
+                        ));
+                    }
+                    LineRead::Line => {
+                        if line_buf == b"\r\n" || line_buf == b"\n" {
+                            break;
+                        }
+                        trailer_count += 1;
+                        if trailer_count > MAX_CHUNK_TRAILER_LINES {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "too many chunked trailer headers",
+                            ));
+                        }
+                    }
                 }
             }
             break;
         }
 
-        if out.len().saturating_add(chunk_size) > MAX_BODY_BYTES {
+        if out.len().saturating_add(chunk_size) > max_body_bytes {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "chunked HTTP body exceeded limit",
@@ -471,14 +571,15 @@ pub fn decode_chunked_reader<R: BufRead>(reader: &mut R) -> io::Result<Vec<u8>> 
         out.resize(start + chunk_size, 0);
         reader.read_exact(&mut out[start..])?;
 
-        // Consume trailing CRLF (or LF) after chunk data.
-        line.clear();
-        let m = reader.read_line(&mut line)?;
-        if m == 0 || (line != "\r\n" && line != "\n") {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "malformed chunked framing: missing CRLF after chunk payload",
-            ));
+        // Consume trailing CRLF (or LF) after chunk data with strict byte bound.
+        match read_limited_line(reader, &mut line_buf, MAX_CHUNK_LINE_BYTES)? {
+            LineRead::Line if line_buf == b"\r\n" || line_buf == b"\n" => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "malformed chunked framing: missing CRLF after chunk payload",
+                ));
+            }
         }
     }
 
@@ -795,5 +896,69 @@ mod tests {
         assert!(!discovery.docker_available);
         assert!(!discovery.podman_available);
         assert!(discovery.containers.is_empty());
+    }
+
+    #[test]
+    fn rejects_oversized_chunk_lines_trailers_and_eof_body() {
+        let huge_chunk_line = format!("{}\r\n", "a".repeat(MAX_CHUNK_LINE_BYTES + 32));
+        let err = decode_chunked_bytes(huge_chunk_line.as_bytes()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let huge_trailer = format!(
+            "2\r\nhi\r\n0\r\nX-Big: {}\r\n\r\n",
+            "b".repeat(MAX_CHUNK_LINE_BYTES + 32)
+        );
+        let err = decode_chunked_bytes(huge_trailer.as_bytes()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let eof_resp = b"HTTP/1.1 200 OK\r\n\r\n0123456789abcdef";
+        let mut cursor = io::Cursor::new(&eof_resp[..]);
+        let err = read_http_response_with_limit(&mut cursor, 8).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_http_request_enforces_total_deadline_against_drip_server() {
+        use std::os::unix::net::UnixListener;
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "radar-drip-test-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 256];
+                let _ = stream.read(&mut req);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n");
+                let _ = stream.flush();
+                for _ in 0..25 {
+                    if stream.write_all(b"x").is_err() || stream.flush().is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        });
+
+        let start = Instant::now();
+        let res = unix_http_request(&sock_path, "GET", "/containers/json", Duration::from_millis(120));
+        let elapsed = start.elapsed();
+
+        assert!(res.is_err(), "expected deadline timeout error");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "drip server should be cut off near 120ms, took {elapsed:?}"
+        );
+
+        let _ = server.join();
+        let _ = std::fs::remove_file(&sock_path);
     }
 }

@@ -7,6 +7,99 @@ use serde::{Deserialize, Serialize};
 use crate::model::{DevCategory, ProcessInfo, ProcessOrigin, TrustStatus};
 use crate::wsl::ContainerInfo;
 
+/// Validate and normalize an absolute Windows drive path (`<drive>:\...`), rejecting relative
+/// paths, UNC paths, empty segments, and `.` / `..` traversal components.
+fn normalize_absolute_drive_path(path: &str, trim_trailing_slash: bool) -> Option<String> {
+    let mut norm = path
+        .trim()
+        .trim_start_matches(r"\\?\")
+        .trim_start_matches(r"\??\")
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    if trim_trailing_slash {
+        while norm.len() > 3 && norm.ends_with('\\') {
+            norm.pop();
+        }
+    }
+    let bytes = norm.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return None;
+    }
+    let rest = &norm[3..];
+    if rest.is_empty() {
+        if trim_trailing_slash {
+            return Some(norm);
+        }
+        return None;
+    }
+    if rest
+        .split('\\')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    Some(norm)
+}
+
+/// Strictly check whether `exe_path` resides directly inside an inbox Windows OS directory.
+///
+/// Rejects relative paths, UNC paths, traversal segments (`.` / `..`), and arbitrary user paths
+/// that merely contain substrings like `\windows\system32\`.
+pub fn is_windows_system_exe_path(
+    exe_path: &str,
+    system_root: Option<&str>,
+    include_edge_webview: bool,
+) -> bool {
+    let Some(norm) = normalize_absolute_drive_path(exe_path, false) else {
+        return false;
+    };
+
+    let root_clean = match system_root {
+        Some(root) => {
+            let Some(clean) = normalize_absolute_drive_path(root, true) else {
+                return false;
+            };
+            clean.trim_end_matches('\\').to_string()
+        }
+        None => format!(r"{}\windows", &norm[..2]),
+    };
+
+    const ROOT_SUBDIRS: &[&str] = &[
+        r"\system32\",
+        r"\syswow64\",
+        r"\systemapps\",
+        r"\winsxs\",
+        r"\servicing\",
+        r"\immersivecontrolpanel\",
+    ];
+    if ROOT_SUBDIRS
+        .iter()
+        .any(|sub| norm.starts_with(&format!("{root_clean}{sub}")))
+    {
+        return true;
+    }
+    if norm == format!(r"{root_clean}\explorer.exe") {
+        return true;
+    }
+
+    let sys_drive = &root_clean[..2];
+    if norm.starts_with(&format!(r"{sys_drive}\programdata\microsoft\windows defender\"))
+        || norm.starts_with(&format!(r"{sys_drive}\program files\windows defender\"))
+    {
+        return true;
+    }
+
+    if include_edge_webview
+        && norm.starts_with(&format!(
+            r"{sys_drive}\program files (x86)\microsoft\edgewebview\"
+        ))
+    {
+        return true;
+    }
+
+    false
+}
+
 /// Filter processes by execution environment.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum OriginFilter {
@@ -175,27 +268,7 @@ fn is_windows_system_noise(proc: &ProcessInfo) -> bool {
     }
 
     if let Some(path) = &proc.exe_path {
-        let norm = path
-            .trim()
-            .trim_start_matches(r"\\?\")
-            .trim_start_matches(r"\??\")
-            .replace('/', "\\")
-            .to_ascii_lowercase();
-
-        const SYSTEM_PATH_MARKERS: &[&str] = &[
-            r"\windows\system32\",
-            r"\windows\syswow64\",
-            r"\windows\systemapps\",
-            r"\windows\winsxs\",
-            r"\windows\servicing\",
-            r"\windows\immersivecontrolpanel\",
-            r"\windows\explorer.exe",
-            r"\programdata\microsoft\windows defender\",
-            r"\program files\windows defender\",
-            r"\program files (x86)\microsoft\edgewebview\",
-        ];
-
-        if SYSTEM_PATH_MARKERS.iter().any(|m| norm.contains(m)) {
+        if is_windows_system_exe_path(path, None, true) {
             return true;
         }
     }
@@ -448,16 +521,16 @@ fn score_token_against_process(token: &str, proc: &ProcessInfo) -> Option<(i32, 
     best
 }
 
-/// Filter and sort processes using smart system-noise hiding, origin/port/category filters,
-/// and multi-token fuzzy search.
-pub fn filter_processes<'a>(
-    processes: &'a [ProcessInfo],
+/// Filter and sort borrowed process references using smart system-noise hiding,
+/// origin/port/category filters, and multi-token fuzzy search without cloning `ProcessInfo`.
+pub fn filter_process_refs<'a>(
+    processes: &[&'a ProcessInfo],
     options: &FilterOptions,
 ) -> Vec<FilteredProcess<'a>> {
     let tokens: Vec<&str> = options.query.split_whitespace().collect();
     let mut results = Vec::new();
 
-    for proc in processes {
+    for &proc in processes {
         if !options.show_system && is_system_noise(proc) {
             continue;
         }
@@ -548,6 +621,16 @@ pub fn filter_processes<'a>(
     });
 
     results
+}
+
+/// Filter and sort processes using smart system-noise hiding, origin/port/category filters,
+/// and multi-token fuzzy search.
+pub fn filter_processes<'a>(
+    processes: &'a [ProcessInfo],
+    options: &FilterOptions,
+) -> Vec<FilteredProcess<'a>> {
+    let refs: Vec<&'a ProcessInfo> = processes.iter().collect();
+    filter_process_refs(&refs, options)
 }
 
 /// Filter Docker/Podman containers by a fuzzy search query (matching name, image,
@@ -830,5 +913,44 @@ mod tests {
         let scattered = fuzzy_score("next", "n_e_x_something_t").unwrap();
         assert!(prefix > scattered);
         assert!(fuzzy_score("zzz", "node.exe").is_none());
+    }
+
+    #[test]
+    fn rejects_spoofed_and_traversal_windows_system_paths_in_noise_filter() {
+        let spoof = make_proc(
+            9001,
+            ProcessOrigin::Windows,
+            "payload.exe",
+            Some(r"C:\Users\attacker\windows\system32\payload.exe"),
+            None,
+            None,
+            TrustStatus::Unsigned,
+            vec![],
+        );
+        assert!(!is_system_noise(&spoof));
+
+        let traversal = make_proc(
+            9002,
+            ProcessOrigin::Windows,
+            "evil.exe",
+            Some(r"C:\Windows\System32\..\Users\evil.exe"),
+            None,
+            None,
+            TrustStatus::Unsigned,
+            vec![],
+        );
+        assert!(!is_system_noise(&traversal));
+
+        let real_sys = make_proc(
+            9003,
+            ProcessOrigin::Windows,
+            "customsvc.exe",
+            Some(r"\\?\C:\Windows\System32\customsvc.exe"),
+            None,
+            None,
+            TrustStatus::Unknown,
+            vec![],
+        );
+        assert!(is_system_noise(&real_sys));
     }
 }

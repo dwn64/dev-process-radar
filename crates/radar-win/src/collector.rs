@@ -91,9 +91,28 @@ pub fn enumerate_windows_processes(buf: &mut Vec<u64>) -> Result<Vec<RawProcessE
         };
 
         // SAFETY: `buf` is a contiguous `Vec<u64>` of `byte_len` initialized bytes.
-        let raw_bytes =
-            unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, byte_len) };
-        return Ok(parse_system_process_info_buffer(raw_bytes, valid_bytes));
+        let entries = {
+            let raw_bytes =
+                unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, byte_len) };
+            parse_system_process_info_buffer(raw_bytes, valid_bytes)
+        };
+
+        // After a transient process-count spike, shrink the oversized buffer back down.
+        let capacity_bytes = buf.capacity().saturating_mul(size_of::<u64>());
+        if capacity_bytes > 2 * 1024 * 1024
+            && capacity_bytes > valid_bytes.saturating_mul(4)
+        {
+            let target_words = valid_bytes
+                .saturating_mul(2)
+                .max(512 * 1024)
+                .div_ceil(size_of::<u64>());
+            if target_words < buf.capacity() {
+                buf.resize(target_words, 0);
+                buf.shrink_to_fit();
+            }
+        }
+
+        return Ok(entries);
     }
 
     Err(CoreError::Io(
@@ -132,6 +151,18 @@ impl NativeWindowsCollector {
             last_system_times: None,
             cpu_count: detect_logical_cpu_count(),
         }
+    }
+
+    /// Release large reusable buffers and caches while hidden in the tray.
+    ///
+    /// The 512 KiB–256 MiB kernel enumeration buffer, per-process metadata cache, and CPU delta
+    /// tracker are all freed immediately and repopulate cleanly on the next [`Self::collect_host`].
+    pub fn on_park(&mut self) {
+        self.proc_buf = Vec::new();
+        self.meta_cache = ProcessMetaCache::new();
+        self.cpu_tracker = CpuDeltaTracker::new();
+        self.last_sample_at = None;
+        self.last_system_times = None;
     }
 
     pub fn collect_host(&mut self) -> Result<HostSnapshot, CoreError> {

@@ -221,6 +221,66 @@ pub enum AgentEvent {
     Error { message: String },
 }
 
+/// Outcome of reading a bounded line from a buffered stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineRead {
+    /// Clean EOF reached with zero bytes read for the next line.
+    Eof,
+    /// A full line (up to `max_bytes`) was read into the destination buffer.
+    Line,
+    /// The line exceeded `max_bytes`; excess bytes up to the next `\n` (or EOF) were discarded.
+    TooLong,
+}
+
+/// Read a single `\n`-delimited line from `reader` into `out` enforcing a strict `max_bytes` cap.
+///
+/// When a line exceeds `max_bytes`, `out` is cleared and all remaining bytes until `\n` or EOF
+/// are drained without allocating unbounded memory, keeping subsequent reads synchronized.
+pub fn read_limited_line<R: std::io::BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<LineRead> {
+    out.clear();
+    let mut overflowed = false;
+
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            if overflowed {
+                return Ok(LineRead::TooLong);
+            }
+            return Ok(if out.is_empty() {
+                LineRead::Eof
+            } else {
+                LineRead::Line
+            });
+        }
+
+        let newline_pos = avail.iter().position(|&b| b == b'\n');
+        let take_len = newline_pos.map_or(avail.len(), |idx| idx + 1);
+
+        if !overflowed {
+            if out.len().saturating_add(take_len) <= max_bytes {
+                out.extend_from_slice(&avail[..take_len]);
+            } else {
+                overflowed = true;
+                out.clear();
+            }
+        }
+
+        reader.consume(take_len);
+
+        if newline_pos.is_some() {
+            return Ok(if overflowed {
+                LineRead::TooLong
+            } else {
+                LineRead::Line
+            });
+        }
+    }
+}
+
 /// Serialize a protocol message into a single JSONL line (without trailing newline).
 pub fn encode_jsonl<T: Serialize>(value: &T) -> Result<String, serde_json::Error> {
     serde_json::to_string(value)
@@ -282,5 +342,23 @@ mod tests {
             protocol: Protocol::Tcp,
         };
         assert_eq!(mapped.display_compact(), ":8080->80/tcp");
+    }
+
+    #[test]
+    fn read_limited_line_bounds_oversized_lines_and_recovers_on_next_line() {
+        let input = b"ok1\n0123456789abcdef\nok2";
+        let mut reader = std::io::BufReader::with_capacity(4, &input[..]);
+        let mut buf = Vec::new();
+
+        assert_eq!(read_limited_line(&mut reader, &mut buf, 10).unwrap(), LineRead::Line);
+        assert_eq!(buf, b"ok1\n");
+
+        assert_eq!(read_limited_line(&mut reader, &mut buf, 10).unwrap(), LineRead::TooLong);
+        assert!(buf.is_empty());
+
+        assert_eq!(read_limited_line(&mut reader, &mut buf, 10).unwrap(), LineRead::Line);
+        assert_eq!(buf, b"ok2");
+
+        assert_eq!(read_limited_line(&mut reader, &mut buf, 10).unwrap(), LineRead::Eof);
     }
 }

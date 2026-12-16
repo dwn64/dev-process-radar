@@ -39,6 +39,39 @@ pub fn split_cmdline(cmdline: &str) -> Vec<String> {
     args
 }
 
+/// Normalize a local Windows executable path into a canonical cache key for icon extraction
+/// and UI texture lookup (`c:\program files\nodejs\node.exe`), rejecting UNC/network/WSL paths.
+pub fn normalize_icon_cache_key(exe_path: &str) -> Option<String> {
+    let trimmed = exe_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix(r"\??\"))
+        .unwrap_or(trimmed);
+
+    if stripped.starts_with(r"\\")
+        || stripped.starts_with("//")
+        || stripped
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case(r"unc\") || p.eq_ignore_ascii_case("unc/"))
+    {
+        return None;
+    }
+
+    let bytes = stripped.as_bytes();
+    if bytes.len() < 4
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || (bytes[2] != b'\\' && bytes[2] != b'/')
+    {
+        return None;
+    }
+
+    Some(stripped.replace('/', r"\").to_ascii_lowercase())
+}
+
 /// Shorten a Windows, WSL (`/mnt/c/Users/...`), or Linux working directory to a compact form
 /// such as `"~/work/admin-web"`.
 pub fn shorten_cwd(cwd: &str) -> String {
@@ -53,10 +86,16 @@ pub fn shorten_cwd(cwd: &str) -> String {
         return "/".to_string();
     }
 
-    // Match Windows home directories: `C:/Users/<user>/...`
-    let lower = normalized.to_ascii_lowercase();
-    if lower.len() >= 10 && lower.as_bytes()[1] == b':' && lower[2..].starts_with("/users/") {
-        let rest = &normalized[9..]; // after "C:/Users/"
+    // Match Windows home directories: `C:/Users/<user>/...` (only ASCII drive + `/users/` prefix).
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 9
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && normalized
+            .get(2..9)
+            .is_some_and(|s| s.eq_ignore_ascii_case("/users/"))
+    {
+        let rest = &normalized[9..];
         if let Some(slash) = rest.find('/') {
             return format!("~{}", &rest[slash..]);
         } else {
@@ -64,13 +103,26 @@ pub fn shorten_cwd(cwd: &str) -> String {
         }
     }
 
-    // Match WSL Windows mount home directories: `/mnt/c/Users/<user>/...`
-    if lower.starts_with("/mnt/") && lower.len() > 13 && lower[6..].starts_with("/users/") {
-        let rest = &normalized[13..]; // after "/mnt/c/Users/"
-        if let Some(slash) = rest.find('/') {
-            return format!("~{}", &rest[slash..]);
-        } else {
-            return "~".to_string();
+    // Match WSL Windows mount home directories: `/mnt/<drive>/Users/<user>/...`.
+    if normalized
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("/mnt/"))
+    {
+        let after_mnt = &normalized[5..];
+        if let Some((drive, after_drive)) = after_mnt.split_once('/') {
+            if drive.len() == 1
+                && drive.as_bytes()[0].is_ascii_alphabetic()
+                && after_drive
+                    .get(..6)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("users/"))
+            {
+                let rest = &after_drive[6..];
+                if let Some(slash) = rest.find('/') {
+                    return format!("~{}", &rest[slash..]);
+                } else {
+                    return "~".to_string();
+                }
+            }
         }
     }
 
@@ -134,15 +186,58 @@ pub fn infer_project_name(cwd: &str) -> Option<String> {
         "packages",
     ];
 
+    const STOP_DIRS: &[&str] = &[
+        "users",
+        "home",
+        "root",
+        "mnt",
+        "windows",
+        "system32",
+        "desktop",
+        "downloads",
+        "documents",
+        "appdata",
+        "local",
+        "roaming",
+        "program files",
+        "program files (x86)",
+        "programdata",
+        "temp",
+        "tmp",
+        "cache",
+        "scratch",
+    ];
+
+    // Any path anchored under OS program/temp storage or hidden tool directories
+    // (such as `.config` or `AppData`) does not represent a developer project name.
+    let last_idx = segments.len().saturating_sub(1);
+    for (idx, seg) in segments.iter().enumerate() {
+        let lower = seg.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "appdata"
+                | "programdata"
+                | "program files"
+                | "program files (x86)"
+                | "windows"
+                | "system32"
+                | "temp"
+                | "tmp"
+                | "cache"
+                | "scratch"
+        ) {
+            return None;
+        }
+        if lower.starts_with('.') && !(idx == last_idx && lower == ".venv") {
+            return None;
+        }
+    }
+
     for seg in segments.iter().rev() {
         let lower = seg.to_ascii_lowercase();
-        if lower == "users"
-            || lower == "home"
-            || lower == "root"
-            || lower == "mnt"
-            || lower == "windows"
-            || lower == "system32"
+        if STOP_DIRS.contains(&lower.as_str())
             || lower.ends_with(':')
+            || (lower.starts_with('.') && lower != ".venv")
         {
             return None;
         }
@@ -151,7 +246,7 @@ pub fn infer_project_name(cwd: &str) -> Option<String> {
         }
     }
 
-    segments.last().map(|s| (*s).to_string())
+    None
 }
 
 fn basename(path: &str) -> &str {
@@ -1215,11 +1310,54 @@ mod tests {
     #[test]
     fn shortens_wsl_and_linux_paths() {
         assert_eq!(shorten_cwd("/mnt/c/Users/bob/work/app/"), "~/work/app");
+        assert_eq!(shorten_cwd("/mnt/C/Users/Alice"), "~");
+        assert_eq!(shorten_cwd("/mnt/d/Users/张三/work/app"), "~/work/app");
+        assert_eq!(shorten_cwd(r"C:\Users\bob\work\app"), "~/work/app");
         assert_eq!(shorten_cwd("/home/bob/services/ws"), "~/services/ws");
         assert_eq!(shorten_cwd("/root/devprocessmgr"), "~/devprocessmgr");
+        // Multi-byte UTF-8 after `/mnt/` or before `:` must never panic on byte-index slicing.
+        assert_eq!(shorten_cwd("/mnt/中文/users/alice/proj"), "…/users/alice/proj");
+        assert_eq!(shorten_cwd("/mnt/é/users/bob/proj"), "…/users/bob/proj");
+        assert_eq!(shorten_cwd("/mnt/é/users/bob"), "/mnt/é/users/bob");
+        assert_eq!(shorten_cwd("é:/Users/alice/proj"), "é:/Users/alice/proj");
         assert_eq!(
             infer_project_name(r"C:\Users\bob\work\admin-web\src").as_deref(),
             Some("admin-web")
         );
+        assert_eq!(infer_project_name(r"C:\Users\dev\Desktop"), None);
+        assert_eq!(
+            infer_project_name(r"C:\Users\dev\.config\tool"),
+            None
+        );
+        assert_eq!(
+            infer_project_name(r"C:\Users\dev\AppData\Local\Temp"),
+            None
+        );
+        assert_eq!(infer_project_name(r"C:\Users\dev\Downloads"), None);
+    }
+
+    #[test]
+    fn normalizes_local_windows_icon_keys_and_rejects_unc_or_unix() {
+        assert_eq!(
+            normalize_icon_cache_key(r"  C:\Program Files\nodejs\node.exe ").as_deref(),
+            Some(r"c:\program files\nodejs\node.exe")
+        );
+        assert_eq!(
+            normalize_icon_cache_key(r"\\?\C:\Users\dev/App.exe").as_deref(),
+            Some(r"c:\users\dev\app.exe")
+        );
+        assert_eq!(
+            normalize_icon_cache_key(r"\??\d:/Tools/Bin/Tool.EXE").as_deref(),
+            Some(r"d:\tools\bin\tool.exe")
+        );
+        assert_eq!(normalize_icon_cache_key(""), None);
+        assert_eq!(normalize_icon_cache_key(r"\\server\share\a.exe"), None);
+        assert_eq!(normalize_icon_cache_key(r"\\?\UNC\server\share\a.exe"), None);
+        assert_eq!(
+            normalize_icon_cache_key(r"\\wsl.localhost\Ubuntu\usr\bin\node"),
+            None
+        );
+        assert_eq!(normalize_icon_cache_key("/usr/bin/node"), None);
+        assert_eq!(normalize_icon_cache_key(r"é:\foo\bar.exe"), None);
     }
 }

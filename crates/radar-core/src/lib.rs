@@ -11,10 +11,13 @@ pub mod tree;
 pub mod wsl;
 
 pub use demo::DemoDataProvider;
-pub use dev_context::{extract_dev_context, infer_project_name, shorten_cwd, split_cmdline};
+pub use dev_context::{
+    extract_dev_context, infer_project_name, normalize_icon_cache_key, shorten_cwd, split_cmdline,
+};
 pub use filter::{
-    filter_containers, filter_processes, fuzzy_score, is_system_noise, is_wsl_vm_process,
-    FilterOptions, FilteredProcess, MatchField, OriginFilter, SortColumn,
+    filter_containers, filter_process_refs, filter_processes, fuzzy_score, is_system_noise,
+    is_windows_system_exe_path, is_wsl_vm_process, FilterOptions, FilteredProcess, MatchField,
+    OriginFilter, SortColumn,
 };
 pub use model::{
     DevCategory, DevContext, HostSnapshot, PortBinding, ProcessIdentity, ProcessInfo,
@@ -26,8 +29,9 @@ pub use traits::{
 };
 pub use tree::{ProcessTree, TreeRow};
 pub use wsl::{
-    decode_jsonl, encode_jsonl, AgentCommand, AgentEvent, ContainerActionKind, ContainerInfo,
-    ContainerRuntime, ContainerState, PortMapping, WslDistroSnapshot, WSL_PROTOCOL_VERSION,
+    decode_jsonl, encode_jsonl, read_limited_line, AgentCommand, AgentEvent, ContainerActionKind,
+    ContainerInfo, ContainerRuntime, ContainerState, LineRead, PortMapping, WslDistroSnapshot,
+    WSL_PROTOCOL_VERSION,
 };
 
 /// Windows FILETIME epoch offset (1601-01-01 to 1970-01-01) in 100-nanosecond intervals.

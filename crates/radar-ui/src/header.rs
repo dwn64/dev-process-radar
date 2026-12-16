@@ -1,36 +1,50 @@
-//! Decluttered command header, visual host telemetry meters, Raycast-style search input,
-//! refined action controls, three-tab navigation bar, and sleek 26px bottom status footer.
+//! Native desktop spatial chrome for **Dev Process Radar**:
+//!
+//! - [`show_header`]: Unified full-width `52px` top command & navigation bar with sidebar toggle,
+//!   brand mark, segmented view switcher (`应用` / `端口` / `WSL`), centered search box,
+//!   compact layout mode switcher, live/paused pill, refresh button, and theme toggle.
+//! - [`show_sidebar`]: Calm collapsible `192px` left filter & host telemetry rail positioned
+//!   cleanly below the top command bar.
+//! - [`render_footer`]: Quiet `28px` full-width status & keyboard shortcut bar with single-baseline
+//!   explicit painting.
 
 use egui::{
     Align, Align2, Color32, CornerRadius, FontFamily, FontId, Id, Layout, Margin, Pos2, Rect,
-    Response, RichText, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, Vec2,
+    Response, RichText, Sense, Shape, SidePanel, Stroke, StrokeKind, TextEdit, TopBottomPanel, Ui,
+    Vec2,
 };
 use radar_core::{format_bytes, SnapshotStats, SystemSnapshot, WslHostStatus};
 
-use crate::ports_view::PortSortKey;
-use crate::processes_view::ProcessSortKey;
+use crate::ports_view::{PortChipCounts, PortQuickFilter};
+use crate::processes_view::QuickChipCounts;
 use crate::theme::{
-    badge_pill, blend, hairline, host_meter_chip, keycap, paint_radar_emblem, paint_search_icon,
+    blend, hairline, keycap, paint_micro_bar, paint_search_icon, paint_sidebar_toggle_icon,
     paint_status_dot, paint_theme_icon, RadarPalette,
 };
 use crate::{QuickFilter, RadarUiState, UiTab, ViewMode};
 
+/// Fixed height of the unified full-width top command & navigation bar.
+pub const COMMAND_BAR_HEIGHT: f32 = 52.0;
+
+/// Fixed width of the collapsible left filter & telemetry sidebar.
+pub const SIDEBAR_WIDTH: f32 = 192.0;
+
 /// Fixed height of the bottom status & keyboard shortcut bar (also used to anchor toasts cleanly above it).
-pub const FOOTER_HEIGHT: f32 = 26.0;
+pub const FOOTER_HEIGHT: f32 = 28.0;
 
 /// Deterministic egui `Id` for the command-palette search input (used for focus detection & shortcuts).
 pub fn search_input_id() -> Id {
     Id::new("radar_command_search_input")
 }
 
-/// Outputs emitted by the top command header during a frame.
+/// Outputs emitted by the top command bar / sidebar during a frame.
 #[derive(Debug, Default)]
 pub struct HeaderSignals {
     pub refresh_requested: bool,
     pub theme_toggled: bool,
 }
 
-/// Counts shown in the three navigation tab badges.
+/// Counts shown in the top navigation switcher badges.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TabCounts {
     pub processes: usize,
@@ -38,21 +52,268 @@ pub struct TabCounts {
     pub wsl_items: usize,
 }
 
-/// Render the compact 3-row command header (~106px total height):
-/// - Row 1 (26px): Brand + calm inline KPI readout + WSL pill | Host RAM/CPU meters + icon theme toggle
-/// - Row 2 (30px): Raycast-style search input | Show System switch, Flat|Tree toggle, Live/Paused, Refresh
-/// - Row 3 (30px): Three developer tabs with crisp 2px active underline + quiet view context
-pub fn show_header(
+/// Render the calm collapsible `192px` left filter & host telemetry rail starting below the top bar.
+#[allow(clippy::too_many_arguments)]
+pub fn show_sidebar(
     ctx: &egui::Context,
     state: &mut RadarUiState,
     snapshot: &SystemSnapshot,
     stats: &SnapshotStats,
+    _tab_counts: TabCounts,
+    proc_counts: QuickChipCounts,
+    port_counts: PortChipCounts,
+    p: &RadarPalette,
+) -> HeaderSignals {
+    let signals = HeaderSignals::default();
+
+    SidePanel::left("radar_sidebar")
+        .resizable(false)
+        .exact_width(SIDEBAR_WIDTH)
+        .show_separator_line(false)
+        .frame(
+            egui::Frame::NONE
+                .fill(p.bg_sidebar)
+                .inner_margin(Margin::ZERO),
+        )
+        .show(ctx, |ui| {
+            let panel_rect = ui.max_rect();
+            ui.spacing_mut().item_spacing.y = 0.0;
+
+            let bottom_block_h = 148.0;
+            let middle_h = (ui.available_height() - bottom_block_h).max(120.0);
+
+            // --- 1. Contextual Filter Area ---
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), middle_h),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    egui::Frame::NONE
+                        .inner_margin(Margin {
+                            left: 10,
+                            right: 10,
+                            top: 12,
+                            bottom: 8,
+                        })
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+
+                            match state.active_tab {
+                                UiTab::Processes => {
+                                    sidebar_section_label(ui, "筛选条件", p);
+                                    ui.add_space(4.0);
+                                    let counts = proc_counts;
+                                    sidebar_filter_item(
+                                        ui,
+                                        "全部应用",
+                                        counts.all,
+                                        state.quick_filter == QuickFilter::All,
+                                        p.accent_sky,
+                                        "显示所有已过滤的开发应用与工具",
+                                        p,
+                                        || state.quick_filter = QuickFilter::All,
+                                    );
+                                    sidebar_filter_item(
+                                        ui,
+                                        "监听端口",
+                                        counts.listening,
+                                        state.quick_filter == QuickFilter::Listening,
+                                        p.accent_sky,
+                                        "只显示正在监听网络端口的服务",
+                                        p,
+                                        || state.quick_filter = QuickFilter::Listening,
+                                    );
+                                    sidebar_filter_item(
+                                        ui,
+                                        "高内存 (≥256M)",
+                                        counts.high_mem,
+                                        state.quick_filter == QuickFilter::HighMem,
+                                        p.accent_sky,
+                                        "只显示内存占用大于等于 256 MB 的应用",
+                                        p,
+                                        || state.quick_filter = QuickFilter::HighMem,
+                                    );
+                                    sidebar_filter_item(
+                                        ui,
+                                        "仅 Windows",
+                                        counts.windows,
+                                        state.quick_filter == QuickFilter::Windows,
+                                        p.accent_sky,
+                                        "只显示 Windows 宿主机进程",
+                                        p,
+                                        || state.quick_filter = QuickFilter::Windows,
+                                    );
+                                    sidebar_filter_item(
+                                        ui,
+                                        "仅 WSL2",
+                                        counts.wsl,
+                                        state.quick_filter == QuickFilter::Wsl,
+                                        p.accent_sky,
+                                        "只显示 WSL2 Linux 子系统进程",
+                                        p,
+                                        || state.quick_filter = QuickFilter::Wsl,
+                                    );
+                                }
+                                UiTab::Ports => {
+                                    sidebar_section_label(ui, "端口筛选", p);
+                                    ui.add_space(4.0);
+                                    let counts = port_counts;
+                                    sidebar_filter_item(
+                                        ui,
+                                        "全部端口",
+                                        counts.all,
+                                        state.port_quick_filter == PortQuickFilter::All,
+                                        p.emerald,
+                                        "显示所有监听中的端口",
+                                        p,
+                                        || state.port_quick_filter = PortQuickFilter::All,
+                                    );
+                                    sidebar_filter_item(
+                                        ui,
+                                        "仅 TCP",
+                                        counts.tcp,
+                                        state.port_quick_filter == PortQuickFilter::Tcp,
+                                        p.emerald,
+                                        "仅显示 TCP 监听端点",
+                                        p,
+                                        || state.port_quick_filter = PortQuickFilter::Tcp,
+                                    );
+                                    sidebar_filter_item(
+                                        ui,
+                                        "仅 UDP",
+                                        counts.udp,
+                                        state.port_quick_filter == PortQuickFilter::Udp,
+                                        p.emerald,
+                                        "仅显示 UDP 监听端点",
+                                        p,
+                                        || state.port_quick_filter = PortQuickFilter::Udp,
+                                    );
+                                    sidebar_filter_item(
+                                        ui,
+                                        "仅 Windows",
+                                        counts.windows,
+                                        state.port_quick_filter == PortQuickFilter::Windows,
+                                        p.emerald,
+                                        "只显示 Windows 宿主机监听的端口",
+                                        p,
+                                        || state.port_quick_filter = PortQuickFilter::Windows,
+                                    );
+                                    sidebar_filter_item(
+                                        ui,
+                                        "仅 WSL2",
+                                        counts.wsl,
+                                        state.port_quick_filter == PortQuickFilter::Wsl,
+                                        p.emerald,
+                                        "只显示 WSL2 内部监听的端口",
+                                        p,
+                                        || state.port_quick_filter = PortQuickFilter::Wsl,
+                                    );
+                                }
+                                UiTab::WslAndContainers => {
+                                    sidebar_section_label(ui, "WSL2 状态", p);
+                                    ui.add_space(4.0);
+                                    render_sidebar_wsl_status(ui, &snapshot.wsl_status, p);
+                                }
+                            }
+                        });
+                },
+            );
+
+            // --- 2. Bottom-Pinned Host Telemetry + Show System Process Switch ---
+            hairline(ui, p.border_subtle);
+            egui::Frame::NONE
+                .inner_margin(Margin::symmetric(16, 10))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+
+                    sidebar_section_label_flush(ui, "系统资源", p);
+
+                    let cpu_pct = snapshot.total_cpu_percent.clamp(0.0, 100.0);
+                    let cpu_tone = if cpu_pct >= 75.0 {
+                        p.rose
+                    } else if cpu_pct >= 45.0 {
+                        p.amber
+                    } else {
+                        p.accent_sky
+                    };
+                    sidebar_meter_row(
+                        ui,
+                        "CPU",
+                        &format!("{cpu_pct:.0}%"),
+                        cpu_pct / 100.0,
+                        cpu_tone,
+                        p,
+                    )
+                    .on_hover_text(format!(
+                        "宿主机 CPU: {cpu_pct:.1}% ({} 逻辑核心)",
+                        snapshot.cpu_count.max(1)
+                    ));
+
+                    let ram_ratio = if snapshot.total_memory_bytes > 0 {
+                        (snapshot.used_memory_bytes as f32 / snapshot.total_memory_bytes as f32)
+                            .clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let ram_tone = if ram_ratio >= 0.85 {
+                        p.rose
+                    } else if ram_ratio >= 0.68 {
+                        p.amber
+                    } else {
+                        p.teal
+                    };
+                    let ram_val = if snapshot.total_memory_bytes > 0 {
+                        format_ram_compact(snapshot.used_memory_bytes, snapshot.total_memory_bytes)
+                    } else {
+                        "—".into()
+                    };
+                    sidebar_meter_row(ui, "内存", &ram_val, ram_ratio, ram_tone, p).on_hover_text(
+                        format!(
+                            "宿主机内存: {} / {} ({:.0}%)\n开发进程合计: {}",
+                            format_bytes(snapshot.used_memory_bytes),
+                            format_bytes(snapshot.total_memory_bytes),
+                            ram_ratio * 100.0,
+                            format_bytes(stats.dev_memory_bytes),
+                        ),
+                    );
+
+                    if render_sidebar_show_system_row(
+                        ui,
+                        state.filter.show_system,
+                        stats.hidden_system_processes,
+                        p,
+                    )
+                    .clicked()
+                    {
+                        state.filter.show_system = !state.filter.show_system;
+                    }
+                });
+
+            // Crisp 1px right border separating sidebar from central panel
+            ui.painter().line_segment(
+                [
+                    Pos2::new(panel_rect.right() - 0.5, panel_rect.top()),
+                    Pos2::new(panel_rect.right() - 0.5, panel_rect.bottom()),
+                ],
+                Stroke::new(1.0_f32, p.border_subtle),
+            );
+        });
+
+    signals
+}
+
+/// Render the unified full-width `52px` native desktop top toolbar.
+pub fn show_header(
+    ctx: &egui::Context,
+    state: &mut RadarUiState,
+    snapshot: &SystemSnapshot,
+    _stats: &SnapshotStats,
     tab_counts: TabCounts,
     p: &RadarPalette,
 ) -> HeaderSignals {
     let mut signals = HeaderSignals::default();
 
-    egui::TopBottomPanel::top("radar_command_header")
+    TopBottomPanel::top("radar_command_header")
+        .exact_height(COMMAND_BAR_HEIGHT)
         .show_separator_line(false)
         .frame(
             egui::Frame::NONE
@@ -63,238 +324,106 @@ pub fn show_header(
             ui.spacing_mut().item_spacing.y = 0.0;
 
             egui::Frame::NONE
-                .inner_margin(Margin {
-                    left: 14,
-                    right: 14,
-                    top: 8,
-                    bottom: 0,
-                })
+                .inner_margin(Margin::symmetric(14, 0))
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let row_h = COMMAND_BAR_HEIGHT - 1.0;
+                    let (row_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover());
 
-                    // --- Row 1 (26px): Brand + Borderless Inline KPI + WSL Pill | Host Meters + Theme Icon ---
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(ui.available_width(), 26.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-
-                            // Brand emblem & title
-                            paint_radar_emblem(ui, 20.0, p);
-                            ui.label(
-                                RichText::new("Dev Process Radar")
-                                    .size(14.0)
-                                    .strong()
-                                    .color(p.text_primary),
-                            );
-                            if snapshot.is_demo {
-                                badge_pill(ui, "DEMO", p.accent_indigo, p, true);
-                            }
-
-                            vertical_divider(ui, 13.0, p.border_subtle);
-
-                            // Calm, borderless inline KPI readout
-                            render_inline_kpi_readout(ui, state, stats, p);
-
-                            ui.add_space(2.0);
-
-                            // Clickable WSL Status Pill
-                            if render_wsl_status_pill(ui, &snapshot.wsl_status, p) {
-                                state.active_tab = UiTab::WslAndContainers;
-                            }
-
-                            // Right-aligned Host RAM/CPU mini-meters + Sun/Moon icon Theme Toggle
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(ui.available_width(), 26.0),
-                                Layout::right_to_left(Align::Center),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-
-                                    if render_theme_toggle_button(ui, state.dark_mode, p).clicked()
-                                    {
-                                        state.dark_mode = !state.dark_mode;
-                                        signals.theme_toggled = true;
-                                    }
-
-                                    if snapshot.total_memory_bytes > 0 || snapshot.cpu_count > 0 {
-                                        let cpu_pct =
-                                            snapshot.total_cpu_percent.clamp(0.0, 100.0);
-                                        let cpu_ratio = cpu_pct / 100.0;
-                                        let cpu_tone = if cpu_pct >= 75.0 {
-                                            p.rose
-                                        } else if cpu_pct >= 45.0 {
-                                            p.amber
-                                        } else {
-                                            p.accent_sky
-                                        };
-                                        let cpu_resp = host_meter_chip(
-                                            ui,
-                                            "CPU",
-                                            &format!("{cpu_pct:>2.0}%"),
-                                            cpu_ratio,
-                                            cpu_tone,
-                                            p,
-                                        );
-                                        let cores_note = if snapshot.cpu_count > 0 {
-                                            format!(" ({} logical cores)", snapshot.cpu_count)
-                                        } else {
-                                            String::new()
-                                        };
-                                        cpu_resp.on_hover_text(format!(
-                                            "Host CPU: {cpu_pct:.1}%{cores_note}"
-                                        ));
-                                    }
-
-                                    if snapshot.total_memory_bytes > 0 {
-                                        let ram_ratio = (snapshot.used_memory_bytes as f32
-                                            / snapshot.total_memory_bytes as f32)
-                                            .clamp(0.0, 1.0);
-                                        let ram_tone = if ram_ratio >= 0.85 {
-                                            p.rose
-                                        } else if ram_ratio >= 0.68 {
-                                            p.amber
-                                        } else {
-                                            p.teal
-                                        };
-                                        let ram_text = format_ram_compact(
-                                            snapshot.used_memory_bytes,
-                                            snapshot.total_memory_bytes,
-                                        );
-                                        host_meter_chip(
-                                            ui, "RAM", &ram_text, ram_ratio, ram_tone, p,
-                                        )
-                                        .on_hover_text(format!(
-                                            "Host RAM: {} / {} ({:.0}%)\nVisible dev processes: {}",
-                                            format_bytes(snapshot.used_memory_bytes),
-                                            format_bytes(snapshot.total_memory_bytes),
-                                            ram_ratio * 100.0,
-                                            format_bytes(stats.dev_memory_bytes),
-                                        ));
-                                    }
-                                },
-                            );
-                        },
+                    // 1. Left cluster: sidebar toggle, hairline, primary tabs (+ DEMO badge if demo mode)
+                    let mut left_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(row_rect)
+                            .layout(Layout::left_to_right(Align::Center)),
                     );
+                    left_ui.spacing_mut().item_spacing.x = 8.0;
 
-                    ui.add_space(6.0);
+                    render_sidebar_toggle_button(&mut left_ui, state, p);
 
-                    // --- Row 2 (30px): Raycast-Style Search Input + Action Controls ---
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(ui.available_width(), 30.0),
-                        Layout::right_to_left(Align::Center),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
+                    let (sep_rect, _) =
+                        left_ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
+                    if left_ui.is_rect_visible(sep_rect) {
+                        left_ui.painter().line_segment(
+                            [
+                                Pos2::new(sep_rect.center().x, sep_rect.top()),
+                                Pos2::new(sep_rect.center().x, sep_rect.bottom()),
+                            ],
+                            Stroke::new(1.0_f32, p.border_subtle),
+                        );
+                    }
 
-                            // Refresh icon + text button
-                            if render_refresh_button(ui, p).clicked() {
-                                signals.refresh_requested = true;
-                            }
+                    render_top_nav_tabs(&mut left_ui, state, snapshot, tab_counts, p);
+                    if snapshot.is_demo {
+                        let (bg, _, fg) = p.pill_colors(p.accent_indigo);
+                        let font = FontId::new(9.5, FontFamily::Monospace);
+                        let g = left_ui.painter().layout_no_wrap("DEMO".into(), font, fg);
+                        let (r, _) = left_ui.allocate_exact_size(
+                            Vec2::new((g.size().x + 8.0).ceil(), 17.0),
+                            Sense::hover(),
+                        );
+                        if left_ui.is_rect_visible(r) {
+                            left_ui.painter().rect_filled(r, CornerRadius::same(4), bg);
+                            left_ui.painter().galley(r.center() - g.size() * 0.5, g, fg);
+                        }
+                    }
+                    let left_end = left_ui.min_rect().right();
 
-                            // Live / Paused toggle pill
-                            if render_live_pause_toggle(ui, state.paused, p).clicked() {
-                                state.paused = !state.paused;
-                            }
-
-                            // Flat | Tree segmented toggle (only on Processes tab, exact width)
-                            if state.active_tab == UiTab::Processes {
-                                render_view_mode_toggle(ui, &mut state.view_mode, p);
-                            }
-
-                            // Refined Show System switch pill
-                            if render_show_system_toggle(ui, state.filter.show_system, p).clicked()
-                            {
-                                state.filter.show_system = !state.filter.show_system;
-                            }
-
-                            // Remaining width -> Sleek Raycast-style Command Search Input
-                            let search_width = ui.available_width().max(180.0);
-                            render_search_box(ui, state, search_width, p);
-                        },
+                    // 2. Right cluster: theme toggle, refresh, Live/Paused, layout mode switcher
+                    let mut right_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(row_rect)
+                            .layout(Layout::right_to_left(Align::Center)),
                     );
+                    right_ui.spacing_mut().item_spacing.x = 8.0;
 
-                    ui.add_space(5.0);
+                    if render_theme_toggle_button(&mut right_ui, state.dark_mode, p).clicked() {
+                        state.dark_mode = !state.dark_mode;
+                        signals.theme_toggled = true;
+                    }
 
-                    // --- Row 3 (30px): Clean Tab Bar + Quiet Context Cue ---
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(ui.available_width(), 30.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
+                    if render_refresh_icon_button(&mut right_ui, p).clicked() {
+                        signals.refresh_requested = true;
+                    }
 
-                            render_tab_button(
-                                ui,
-                                "1",
-                                "Processes",
-                                &tab_counts.processes.to_string(),
-                                state.active_tab == UiTab::Processes,
-                                p.accent_sky,
-                                p,
-                                || {
-                                    state.active_tab = UiTab::Processes;
-                                },
-                            );
-                            render_tab_button(
-                                ui,
-                                "2",
-                                "Ports",
-                                &tab_counts.ports.to_string(),
-                                state.active_tab == UiTab::Ports,
-                                p.emerald,
-                                p,
-                                || {
-                                    state.active_tab = UiTab::Ports;
-                                },
-                            );
+                    if render_live_pause_toggle(&mut right_ui, state.paused, p).clicked() {
+                        state.paused = !state.paused;
+                    }
 
-                            let (wsl_badge, wsl_accent) = match &snapshot.wsl_status {
-                                WslHostStatus::Sleeping => ("Stopped".to_string(), p.text_muted),
-                                WslHostStatus::Unavailable => ("N/A".to_string(), p.text_muted),
-                                WslHostStatus::Error { .. } => ("Err".to_string(), p.amber),
-                                WslHostStatus::Active { .. } => {
-                                    (tab_counts.wsl_items.to_string(), p.teal)
-                                }
-                            };
-                            render_tab_button(
-                                ui,
-                                "3",
-                                "WSL & Containers",
-                                &wsl_badge,
-                                state.active_tab == UiTab::WslAndContainers,
-                                wsl_accent,
-                                p,
-                                || {
-                                    state.active_tab = UiTab::WslAndContainers;
-                                },
-                            );
+                    match state.active_tab {
+                        UiTab::Processes => {
+                            render_view_mode_toggle(&mut right_ui, &mut state.view_mode, true, p);
+                        }
+                        UiTab::Ports => {
+                            render_view_mode_toggle(&mut right_ui, &mut state.view_mode, false, p);
+                        }
+                        UiTab::WslAndContainers => {}
+                    }
+                    let right_start = right_ui.min_rect().left();
 
-                            // Airy right side: quiet active sort/view cue (no redundant RAM/CPU text)
-                            let cue = tab_context_cue(state, snapshot, stats);
-                            if !cue.is_empty() && ui.available_width() > 140.0 {
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(ui.available_width(), 30.0),
-                                    Layout::right_to_left(Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(cue).size(10.8).color(p.text_muted),
-                                        );
-                                    },
-                                );
-                            }
-                        },
+                    // 3. Middle search box spanning remaining width smoothly
+                    let mid_gap = 10.0_f32;
+                    let search_left = left_end + mid_gap;
+                    let search_right = (right_start - mid_gap).max(search_left + 120.0);
+                    let search_rect = Rect::from_min_max(
+                        Pos2::new(search_left, row_rect.top()),
+                        Pos2::new(search_right, row_rect.bottom()),
                     );
+                    let mut mid_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(search_rect)
+                            .layout(Layout::left_to_right(Align::Center)),
+                    );
+                    let search_w = mid_ui.available_width().max(120.0);
+                    render_search_box(&mut mid_ui, state, search_w, p);
                 });
 
-            // Crisp full-bleed 1px bottom hairline
             hairline(ui, p.border_subtle);
         });
 
     signals
 }
 
-/// Render the sleek 26px bottom status & keyboard shortcut footer (`TopBottomPanel::bottom("radar_footer")`).
-///
-/// Call after [`show_header`] and BEFORE the side inspector and central panel so it spans
-/// the full window width cleanly underneath all views.
+/// Render the quiet `28px` full-width bottom status & keyboard shortcut bar.
 pub fn render_footer(
     ctx: &egui::Context,
     state: &RadarUiState,
@@ -303,118 +432,711 @@ pub fn render_footer(
     tab_counts: TabCounts,
     p: &RadarPalette,
 ) {
-    egui::TopBottomPanel::bottom("radar_footer")
+    TopBottomPanel::bottom("radar_footer")
         .exact_height(FOOTER_HEIGHT)
         .show_separator_line(false)
         .frame(
             egui::Frame::NONE
-                .fill(p.bg_header)
+                .fill(p.bg_sidebar)
                 .inner_margin(Margin::ZERO),
         )
         .show(ctx, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
+            let (bar_rect, _) = ui.allocate_exact_size(
+                Vec2::new(ui.available_width(), FOOTER_HEIGHT),
+                Sense::hover(),
+            );
+            if !ui.is_rect_visible(bar_rect) {
+                return;
+            }
+            let painter = ui.painter();
 
-            // Crisp full-bleed 1px top hairline
-            hairline(ui, p.border_subtle);
+            // Exact 1px top hairline inside bar_rect.top()
+            painter.line_segment(
+                [
+                    Pos2::new(bar_rect.left(), bar_rect.top() + 0.5),
+                    Pos2::new(bar_rect.right(), bar_rect.top() + 0.5),
+                ],
+                Stroke::new(1.0_f32, p.border_subtle),
+            );
 
-            egui::Frame::NONE
-                .inner_margin(Margin::symmetric(14, 0))
-                .show(ui, |ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(ui.available_width(), FOOTER_HEIGHT - 1.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
+            let inner = Rect::from_min_max(
+                Pos2::new(bar_rect.left() + 16.0, bar_rect.top() + 1.0),
+                Pos2::new(bar_rect.right() - 16.0, bar_rect.bottom()),
+            );
+            let cy = inner.center().y.round();
 
-                            // Left: Live/Paused dot + Active view summary + Global hotkey pill
-                            let (dot_color, halo) = if state.paused {
-                                (p.amber, false)
-                            } else {
-                                (p.emerald, true)
-                            };
-                            paint_status_dot(ui, dot_color, halo);
+            // --- Left side (explicit single-baseline layout against cy) ---
+            let mut cursor_x = inner.left();
 
-                            if state.paused {
-                                ui.label(
-                                    RichText::new("Paused")
-                                        .size(11.0)
-                                        .strong()
-                                        .color(p.amber),
-                                );
-                                dot_sep(ui, p);
-                            }
+            let (dot_color, halo) = if state.paused {
+                (p.amber, false)
+            } else {
+                (p.emerald, true)
+            };
+            let dot_center = Pos2::new(cursor_x + 4.0, cy);
+            if halo {
+                painter.circle_filled(dot_center, 4.4, dot_color.linear_multiply(0.24));
+            }
+            painter.circle_filled(dot_center, 2.6, dot_color);
+            cursor_x += 14.0;
 
-                            let summary = footer_summary_text(state, snapshot, stats, tab_counts);
-                            ui.label(
-                                RichText::new(summary)
-                                    .size(11.0)
-                                    .color(p.text_secondary),
-                            );
+            let prop_font = FontId::new(12.0, FontFamily::Proportional);
+            if state.paused {
+                let paused_g = painter.layout_no_wrap("已暂停".to_string(), prop_font.clone(), p.amber);
+                let pw = paused_g.size().x;
+                painter.galley(
+                    Pos2::new(cursor_x, cy - paused_g.size().y * 0.5),
+                    paused_g,
+                    p.amber,
+                );
+                cursor_x += pw + 6.0;
 
-                            vertical_divider(ui, 11.0, p.border_subtle);
-                            footer_keycap(ui, &state.hotkey_label, p);
+                let sep_g = painter.layout_no_wrap("·".to_string(), prop_font.clone(), p.text_muted);
+                let sw = sep_g.size().x;
+                painter.galley(
+                    Pos2::new(cursor_x, cy - sep_g.size().y * 0.5),
+                    sep_g,
+                    p.text_muted,
+                );
+                cursor_x += sw + 6.0;
+            }
 
-                            // Right: Quiet keyboard legend (emitted right-to-left)
-                            if ui.available_width() >= 410.0 {
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(ui.available_width(), FOOTER_HEIGHT - 1.0),
-                                    Layout::right_to_left(Align::Center),
-                                    |ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
+            let summary = footer_summary_text(state, snapshot, stats, tab_counts);
+            let sum_g = painter.layout_no_wrap(summary, prop_font.clone(), p.text_muted);
+            let sum_w = sum_g.size().x;
+            painter.galley(
+                Pos2::new(cursor_x, cy - sum_g.size().y * 0.5),
+                sum_g,
+                p.text_muted,
+            );
+            cursor_x += sum_w;
 
-                                        footer_shortcut_item(ui, "Esc", "Hide", p);
-                                        dot_sep(ui, p);
-                                        footer_shortcut_item(ui, "/", "Search", p);
-                                        dot_sep(ui, p);
-                                        footer_shortcut_item(ui, "1–3", "Tabs", p);
-                                        dot_sep(ui, p);
-                                        footer_shortcut_item(ui, "Enter", "Inspect", p);
-                                        dot_sep(ui, p);
-                                        footer_shortcut_item(ui, "↑↓", "Navigate", p);
-                                    },
-                                );
-                            }
-                        },
+            if !state.sidebar_open {
+                let cpu_pct = snapshot.total_cpu_percent.clamp(0.0, 100.0);
+                let ram_val = if snapshot.total_memory_bytes > 0 {
+                    format_ram_compact(snapshot.used_memory_bytes, snapshot.total_memory_bytes)
+                } else {
+                    "—".into()
+                };
+                let host_text = format!(" · CPU {cpu_pct:.0}% · 内存 {ram_val}");
+                let host_g = painter.layout_no_wrap(host_text, prop_font.clone(), p.text_secondary);
+                let hw = host_g.size().x;
+                if cursor_x + hw <= inner.right() {
+                    painter.galley(
+                        Pos2::new(cursor_x, cy - host_g.size().y * 0.5),
+                        host_g,
+                        p.text_secondary,
                     );
-                });
+                    cursor_x += hw;
+                }
+            }
+
+            if !state.hotkey_label.is_empty() {
+                let sep_g = painter.layout_no_wrap(" · ".to_string(), prop_font, p.text_muted);
+                let hk_g = painter.layout_no_wrap(
+                    state.hotkey_label.clone(),
+                    FontId::new(11.5, FontFamily::Monospace),
+                    p.text_muted,
+                );
+                let need_w = sep_g.size().x + hk_g.size().x;
+                if cursor_x + need_w <= inner.right() {
+                    let sw = sep_g.size().x;
+                    painter.galley(
+                        Pos2::new(cursor_x, cy - sep_g.size().y * 0.5),
+                        sep_g,
+                        p.text_muted,
+                    );
+                    cursor_x += sw;
+                    let hw = hk_g.size().x;
+                    painter.galley(
+                        Pos2::new(cursor_x, cy - hk_g.size().y * 0.5),
+                        hk_g,
+                        p.text_muted,
+                    );
+                    cursor_x += hw;
+                }
+            }
+
+            // --- Right side (right-to-left explicit keycap + label painting against cy) ---
+            const HINTS: [(&str, &str); 5] = [
+                ("Esc", "隐藏"),
+                ("Ctrl+B", "侧栏"),
+                ("/", "搜索"),
+                ("1-3", "视图"),
+                ("↑↓", "选择"),
+            ];
+
+            let lbl_font = FontId::new(11.5, FontFamily::Proportional);
+            let key_fill = if p.dark_mode {
+                p.surface_raised
+            } else {
+                p.bg_canvas
+            };
+            let key_border = if p.dark_mode {
+                p.border_subtle
+            } else {
+                p.border
+            };
+
+            let mut right_x = inner.right();
+            for (key, label) in HINTS {
+                if right_x <= cursor_x + 20.0 {
+                    break;
+                }
+                let key_font = if key.is_ascii() {
+                    FontId::new(10.5, FontFamily::Monospace)
+                } else {
+                    FontId::new(11.5, FontFamily::Proportional)
+                };
+                let key_g =
+                    painter.layout_no_wrap(key.to_string(), key_font, p.text_secondary);
+                let lbl_g =
+                    painter.layout_no_wrap(label.to_string(), lbl_font.clone(), p.text_muted);
+
+                let kw = (key_g.size().x + 10.0).ceil();
+                let gap = 5.0_f32;
+                let pair_w = kw + gap + lbl_g.size().x;
+                let pair_left = right_x - pair_w;
+
+                if pair_left < cursor_x + 16.0 {
+                    break;
+                }
+
+                let key_rect =
+                    Rect::from_min_size(Pos2::new(pair_left, cy - 8.5), Vec2::new(kw, 17.0));
+                painter.rect(
+                    key_rect,
+                    CornerRadius::same(4),
+                    key_fill,
+                    Stroke::new(1.0_f32, key_border),
+                    StrokeKind::Inside,
+                );
+                painter.galley(
+                    Pos2::new(
+                        key_rect.center().x - key_g.size().x * 0.5,
+                        cy - key_g.size().y * 0.5,
+                    ),
+                    key_g,
+                    p.text_secondary,
+                );
+                painter.galley(
+                    Pos2::new(pair_left + kw + gap, cy - lbl_g.size().y * 0.5),
+                    lbl_g,
+                    p.text_muted,
+                );
+
+                right_x = pair_left - 12.0;
+            }
         });
 }
 
-fn render_inline_kpi_readout(
+fn render_sidebar_toggle_button(ui: &mut Ui, state: &mut RadarUiState, p: &RadarPalette) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let pressed = resp.is_pointer_button_down_on();
+        if pressed {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(6), p.bg_chip_active);
+        } else if hovered {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(6), p.bg_row_hover);
+        }
+        let col = if hovered {
+            p.text_primary
+        } else if state.sidebar_open {
+            p.text_secondary
+        } else {
+            p.text_muted
+        };
+        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(16.0));
+        paint_sidebar_toggle_icon(ui, icon_rect, state.sidebar_open, col);
+    }
+
+    if resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if state.sidebar_open {
+            "收起筛选栏 (Ctrl+B)"
+        } else {
+            "展开筛选栏 (Ctrl+B)"
+        })
+        .clicked()
+    {
+        state.sidebar_open = !state.sidebar_open;
+    }
+}
+
+fn render_top_nav_tabs(
     ui: &mut Ui,
-    state: &RadarUiState,
-    stats: &SnapshotStats,
+    state: &mut RadarUiState,
+    snapshot: &SystemSnapshot,
+    tab_counts: TabCounts,
     p: &RadarPalette,
 ) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 5.0;
-        ui.label(
-            RichText::new(format!("{} dev", stats.visible_dev_processes))
-                .size(11.4)
-                .strong()
-                .color(p.text_primary),
-        );
-        dot_sep(ui, p);
-        let (sys_text, sys_color) = if state.filter.show_system {
-            (
-                format!("{} sys shown", stats.hidden_system_processes),
-                p.amber,
-            )
+    let label_font = FontId::new(13.0, FontFamily::Proportional);
+    let badge_font = FontId::new(11.5, FontFamily::Monospace);
+
+    let (wsl_badge, wsl_accent) = match &snapshot.wsl_status {
+        WslHostStatus::Sleeping => ("休眠".to_string(), p.text_muted),
+        WslHostStatus::Unavailable => ("不可用".to_string(), p.text_muted),
+        WslHostStatus::Error { .. } => ("异常".to_string(), p.amber),
+        WslHostStatus::Active { .. } => (tab_counts.wsl_items.to_string(), p.teal),
+    };
+
+    let proc_sel = state.active_tab == UiTab::Processes;
+    let port_sel = state.active_tab == UiTab::Ports;
+    let wsl_sel = state.active_tab == UiTab::WslAndContainers;
+
+    let label_col = |sel: bool| {
+        if sel {
+            p.text_primary
         } else {
-            (
-                format!("{} sys hidden", stats.hidden_system_processes),
-                p.text_muted,
-            )
+            p.text_secondary
+        }
+    };
+    let count_col = |sel: bool| if sel { p.text_secondary } else { p.text_muted };
+
+    let proc_lbl_fg = label_col(proc_sel);
+    let proc_cnt_fg = count_col(proc_sel);
+    let port_lbl_fg = label_col(port_sel);
+    let port_cnt_fg = count_col(port_sel);
+    let wsl_lbl_fg = label_col(wsl_sel);
+
+    let proc_lg = ui
+        .painter()
+        .layout_no_wrap("应用".into(), label_font.clone(), proc_lbl_fg);
+    let proc_bg = ui.painter().layout_no_wrap(
+        tab_counts.processes.to_string(),
+        badge_font.clone(),
+        proc_cnt_fg,
+    );
+
+    let port_lg = ui
+        .painter()
+        .layout_no_wrap("端口".into(), label_font.clone(), port_lbl_fg);
+    let port_bg = ui.painter().layout_no_wrap(
+        tab_counts.ports.to_string(),
+        badge_font.clone(),
+        port_cnt_fg,
+    );
+
+    let wsl_lg = ui
+        .painter()
+        .layout_no_wrap("WSL".into(), label_font, wsl_lbl_fg);
+    let wsl_bg = ui
+        .painter()
+        .layout_no_wrap(wsl_badge, badge_font, wsl_accent);
+
+    let gap_lbl_badge = 5.0_f32;
+    let seg_pad_x = 8.0_f32;
+    let seg_w = |lg: &egui::Galley, bg: &egui::Galley| -> f32 {
+        (lg.size().x + gap_lbl_badge + bg.size().x + seg_pad_x * 2.0).ceil()
+    };
+
+    let proc_w = seg_w(&proc_lg, &proc_bg);
+    let port_w = seg_w(&port_lg, &port_bg);
+    let wsl_w = seg_w(&wsl_lg, &wsl_bg);
+
+    let pad = 3.0_f32;
+    let gap = 2.0_f32;
+    let total_w = (pad * 2.0 + proc_w + port_w + wsl_w + gap * 2.0).ceil();
+    let total_h = 32.0_f32;
+    let seg_h = total_h - pad * 2.0;
+
+    let (outer_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::hover());
+
+    let proc_rect = Rect::from_min_size(
+        Pos2::new(outer_rect.left() + pad, outer_rect.top() + pad),
+        Vec2::new(proc_w, seg_h),
+    );
+    let port_rect = Rect::from_min_size(
+        Pos2::new(proc_rect.right() + gap, outer_rect.top() + pad),
+        Vec2::new(port_w, seg_h),
+    );
+    let wsl_rect = Rect::from_min_size(
+        Pos2::new(port_rect.right() + gap, outer_rect.top() + pad),
+        Vec2::new(wsl_w, seg_h),
+    );
+
+    let proc_resp = ui
+        .interact(proc_rect, ui.id().with("radar_top_tab_procs"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("运行中的应用与服务 (快捷键 1)");
+    let port_resp = ui
+        .interact(port_rect, ui.id().with("radar_top_tab_ports"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("监听中的 TCP/UDP 端口 (快捷键 2)");
+    let wsl_resp = ui
+        .interact(wsl_rect, ui.id().with("radar_top_tab_wsl"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("WSL2 与 Docker/Podman 容器 (快捷键 3)");
+
+    if proc_resp.clicked() {
+        state.active_tab = UiTab::Processes;
+    }
+    if port_resp.clicked() {
+        state.active_tab = UiTab::Ports;
+    }
+    if wsl_resp.clicked() {
+        state.active_tab = UiTab::WslAndContainers;
+    }
+
+    if ui.is_rect_visible(outer_rect) {
+        let painter = ui.painter();
+        painter.rect_filled(outer_rect, CornerRadius::same(8), p.bg_recessed);
+
+        let active_fill = if p.dark_mode {
+            p.surface_raised
+        } else {
+            p.bg_canvas
         };
-        ui.label(RichText::new(sys_text).size(11.4).color(sys_color));
-        dot_sep(ui, p);
-        ui.label(
-            RichText::new(format!("{} ports", stats.listening_ports_count))
-                .size(11.4)
-                .strong()
-                .color(p.emerald),
+        let active_stroke = if p.dark_mode {
+            Stroke::NONE
+        } else {
+            Stroke::new(1.0_f32, p.border_subtle)
+        };
+
+        let paint_tab = |rect: Rect,
+                         selected: bool,
+                         hovered: bool,
+                         lg: std::sync::Arc<egui::Galley>,
+                         lfg: Color32,
+                         bg: std::sync::Arc<egui::Galley>,
+                         bfg: Color32| {
+            if selected {
+                painter.rect(
+                    rect,
+                    CornerRadius::same(6),
+                    active_fill,
+                    active_stroke,
+                    StrokeKind::Inside,
+                );
+            } else if hovered {
+                painter.rect_filled(rect, CornerRadius::same(6), p.bg_row_hover);
+            }
+            let content_w = lg.size().x + gap_lbl_badge + bg.size().x;
+            let start_x = rect.center().x - content_w * 0.5;
+            let lw = lg.size().x;
+            painter.galley(
+                Pos2::new(start_x, rect.center().y - lg.size().y * 0.5),
+                lg,
+                if hovered && !selected {
+                    p.text_primary
+                } else {
+                    lfg
+                },
+            );
+            painter.galley(
+                Pos2::new(start_x + lw + gap_lbl_badge, rect.center().y - bg.size().y * 0.5),
+                bg,
+                bfg,
+            );
+        };
+
+        paint_tab(
+            proc_rect,
+            proc_sel,
+            proc_resp.hovered(),
+            proc_lg,
+            proc_lbl_fg,
+            proc_bg,
+            proc_cnt_fg,
         );
+        paint_tab(
+            port_rect,
+            port_sel,
+            port_resp.hovered(),
+            port_lg,
+            port_lbl_fg,
+            port_bg,
+            port_cnt_fg,
+        );
+        paint_tab(
+            wsl_rect,
+            wsl_sel,
+            wsl_resp.hovered(),
+            wsl_lg,
+            wsl_lbl_fg,
+            wsl_bg,
+            wsl_accent,
+        );
+    }
+}
+
+fn sidebar_section_label(ui: &mut Ui, title: &str, p: &RadarPalette) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 16.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().text(
+            Pos2::new(rect.left() + 6.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            title,
+            FontId::new(11.0, FontFamily::Proportional),
+            p.text_muted,
+        );
+    }
+}
+
+fn sidebar_section_label_flush(ui: &mut Ui, title: &str, p: &RadarPalette) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 16.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().text(
+            Pos2::new(rect.left(), rect.center().y),
+            Align2::LEFT_CENTER,
+            title,
+            FontId::new(11.0, FontFamily::Proportional),
+            p.text_muted,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sidebar_filter_item(
+    ui: &mut Ui,
+    label: &str,
+    count: usize,
+    active: bool,
+    accent: Color32,
+    tooltip: &str,
+    p: &RadarPalette,
+    on_click: impl FnOnce(),
+) {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 33.0), Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let painter = ui.painter();
+
+        if active {
+            painter.rect_filled(rect, CornerRadius::same(7), p.surface_raised);
+            let pip = Rect::from_min_max(
+                Pos2::new(rect.left() + 2.0, rect.top() + 8.0),
+                Pos2::new(rect.left() + 4.5, rect.bottom() - 8.0),
+            );
+            painter.rect_filled(pip, CornerRadius::same(2), accent);
+        } else if hovered {
+            painter.rect_filled(rect, CornerRadius::same(7), p.bg_row_hover);
+        }
+
+        let text_col = if active || hovered {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
+        let label_g = painter.layout_no_wrap(
+            label.to_string(),
+            FontId::new(13.0, FontFamily::Proportional),
+            text_col,
+        );
+        painter.galley(
+            Pos2::new(rect.left() + 9.0, rect.center().y - label_g.size().y * 0.5),
+            label_g,
+            text_col,
+        );
+
+        let count_col = if active { p.text_secondary } else { p.text_muted };
+        let count_g = painter.layout_no_wrap(
+            count.to_string(),
+            FontId::new(11.8, FontFamily::Monospace),
+            count_col,
+        );
+        painter.galley(
+            Pos2::new(
+                rect.right() - 10.0 - count_g.size().x,
+                rect.center().y - count_g.size().y * 0.5,
+            ),
+            count_g,
+            count_col,
+        );
+    }
+
+    if resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+        .clicked()
+    {
+        on_click();
+    }
+}
+
+fn render_sidebar_wsl_status(ui: &mut Ui, status: &WslHostStatus, p: &RadarPalette) {
+    ui.horizontal(|ui| {
+        ui.add_space(6.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            match status {
+                WslHostStatus::Active { running_distros } => {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        paint_status_dot(ui, p.emerald, true);
+                        ui.label(
+                            RichText::new("虚拟机运行中")
+                                .size(12.0)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                    });
+                    for d in running_distros {
+                        ui.label(
+                            RichText::new(format!("  {d}"))
+                                .monospace()
+                                .size(11.0)
+                                .color(p.text_secondary),
+                        );
+                    }
+                }
+                WslHostStatus::Sleeping => {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        paint_status_dot(ui, p.text_muted, false);
+                        ui.label(
+                            RichText::new("零唤醒休眠中")
+                                .size(12.0)
+                                .color(p.text_secondary),
+                        );
+                    });
+                    ui.label(
+                        RichText::new("0 次 wsl.exe 调用")
+                            .size(10.8)
+                            .color(p.text_muted),
+                    );
+                }
+                WslHostStatus::Unavailable => {
+                    ui.label(
+                        RichText::new("未检测到 WSL2")
+                            .size(11.8)
+                            .color(p.text_muted),
+                    );
+                }
+                WslHostStatus::Error { .. } => {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        paint_status_dot(ui, p.amber, false);
+                        ui.label(
+                            RichText::new("WSL2 连接异常")
+                                .size(11.8)
+                                .color(p.amber),
+                        );
+                    });
+                }
+            }
+        });
     });
+}
+
+fn sidebar_meter_row(
+    ui: &mut Ui,
+    label: &str,
+    value: &str,
+    ratio: f32,
+    tone: Color32,
+    p: &RadarPalette,
+) -> Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::hover());
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.text(
+            Pos2::new(rect.left(), rect.top() + 1.0),
+            Align2::LEFT_TOP,
+            label,
+            FontId::new(11.8, FontFamily::Proportional),
+            p.text_muted,
+        );
+        painter.text(
+            Pos2::new(rect.right(), rect.top()),
+            Align2::RIGHT_TOP,
+            value,
+            FontId::new(12.0, FontFamily::Monospace),
+            p.text_secondary,
+        );
+        let bar_rect = Rect::from_min_size(
+            Pos2::new(rect.left(), rect.bottom() - 5.0),
+            Vec2::new(rect.width(), 4.0),
+        );
+        paint_micro_bar(ui, bar_rect, ratio, tone, p.track_bg);
+    }
+
+    resp
+}
+
+fn render_sidebar_show_system_row(
+    ui: &mut Ui,
+    show_system: bool,
+    hidden_count: usize,
+    p: &RadarPalette,
+) -> Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let painter = ui.painter();
+        if hovered {
+            painter.rect_filled(
+                rect.expand2(Vec2::new(4.0, 0.0)),
+                CornerRadius::same(7),
+                p.bg_row_hover,
+            );
+        }
+
+        let title_col = if show_system || hovered {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
+        painter.text(
+            Pos2::new(rect.left(), rect.top() + 2.0),
+            Align2::LEFT_TOP,
+            "显示系统进程",
+            FontId::new(12.5, FontFamily::Proportional),
+            title_col,
+        );
+        let sub = if show_system {
+            format!("{hidden_count} 项已显示")
+        } else {
+            format!("已隐藏 {hidden_count} 项")
+        };
+        painter.text(
+            Pos2::new(rect.left(), rect.bottom() - 2.0),
+            Align2::LEFT_BOTTOM,
+            sub,
+            FontId::new(10.8, FontFamily::Proportional),
+            if show_system { p.amber } else { p.text_muted },
+        );
+
+        let sw_w = 30.0_f32;
+        let sw_h = 17.0_f32;
+        let track = Rect::from_min_size(
+            Pos2::new(rect.right() - sw_w, rect.center().y - sw_h * 0.5),
+            Vec2::new(sw_w, sw_h),
+        );
+        let track_fill = if show_system { p.amber } else { p.track_bg };
+        painter.rect_filled(track, CornerRadius::same(9), track_fill);
+
+        let thumb_r = 5.5_f32;
+        let thumb_x = if show_system {
+            track.right() - thumb_r - 3.0
+        } else {
+            track.left() + thumb_r + 3.0
+        };
+        let thumb_col = if show_system {
+            Color32::WHITE
+        } else {
+            p.text_muted
+        };
+        painter.circle_filled(Pos2::new(thumb_x, track.center().y), thumb_r, thumb_col);
+    }
+
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if show_system {
+            "当前已显示系统进程 — 点击隐藏系统噪音"
+        } else {
+            "智能过滤已隐藏系统进程 — 点击显示"
+        })
 }
 
 fn format_ram_compact(used_bytes: u64, total_bytes: u64) -> String {
@@ -435,66 +1157,6 @@ fn format_ram_compact(used_bytes: u64, total_bytes: u64) -> String {
     }
 }
 
-fn tab_context_cue(
-    state: &RadarUiState,
-    snapshot: &SystemSnapshot,
-    stats: &SnapshotStats,
-) -> String {
-    match state.active_tab {
-        UiTab::Processes => {
-            if state.view_mode == ViewMode::ProcessTree {
-                "Process Tree · Subtree RAM".to_string()
-            } else {
-                let col = match state.process_sort {
-                    ProcessSortKey::Relevance => "Relevance",
-                    ProcessSortKey::Process => "Name",
-                    ProcessSortKey::Cwd => "Folder",
-                    ProcessSortKey::Ports => "Ports",
-                    ProcessSortKey::Memory => "Memory",
-                    ProcessSortKey::Cpu => "CPU",
-                };
-                let dir = if state.filter.sort_descending {
-                    "↓"
-                } else {
-                    "↑"
-                };
-                format!("Sorted by {col} {dir}")
-            }
-        }
-        UiTab::Ports => {
-            let col = match state.port_sort {
-                PortSortKey::Port => "Port",
-                PortSortKey::Bind => "Bind",
-                PortSortKey::Process => "Process",
-                PortSortKey::Origin => "Origin",
-                PortSortKey::Pid => "PID",
-                PortSortKey::Memory => "Memory",
-            };
-            let dir = if state.port_sort_descending {
-                "↓"
-            } else {
-                "↑"
-            };
-            format!("Sorted by {col} {dir}")
-        }
-        UiTab::WslAndContainers => match &snapshot.wsl_status {
-            WslHostStatus::Active { .. } => {
-                if stats.total_containers > 0 {
-                    format!(
-                        "{} running · {} containers",
-                        stats.running_containers, stats.total_containers
-                    )
-                } else {
-                    "WSL2 live telemetry".to_string()
-                }
-            }
-            WslHostStatus::Sleeping => "Zero-Wake · 0 wsl.exe calls".to_string(),
-            WslHostStatus::Unavailable => "WSL2 unavailable".to_string(),
-            WslHostStatus::Error { .. } => "WSL bridge warning".to_string(),
-        },
-    }
-}
-
 fn footer_summary_text(
     state: &RadarUiState,
     snapshot: &SystemSnapshot,
@@ -503,584 +1165,360 @@ fn footer_summary_text(
 ) -> String {
     match state.active_tab {
         UiTab::Processes => {
+            let unit = if matches!(state.view_mode, ViewMode::FlatList | ViewMode::Cards) {
+                "个应用"
+            } else {
+                "个进程"
+            };
             let filtered =
                 !state.filter.query.trim().is_empty() || state.quick_filter != QuickFilter::All;
             if filtered {
                 format!(
-                    "Showing {} matching processes · {} dev total",
+                    "筛选命中 {} 项 (共 {} 开发者进程)",
                     tab_counts.processes, stats.visible_dev_processes
                 )
             } else if state.filter.show_system {
                 format!(
-                    "Showing {} processes · {} Windows system shown",
+                    "{} {unit} · 已显示 {} 个系统进程",
                     tab_counts.processes, stats.hidden_system_processes
                 )
             } else {
                 format!(
-                    "Showing {} dev processes · {} Windows system hidden",
+                    "{} {unit} · 已隐藏 {} 个系统进程",
                     tab_counts.processes, stats.hidden_system_processes
                 )
             }
         }
         UiTab::Ports => format!(
-            "Showing {} listening ports · {} dev processes",
+            "{} 个监听端口 · {} 个开发者进程",
             tab_counts.ports, stats.visible_dev_processes
         ),
         UiTab::WslAndContainers => match &snapshot.wsl_status {
             WslHostStatus::Active { running_distros } => {
-                let distros = running_distros.len().max(1);
-                let distro_word = if distros == 1 { "distro" } else { "distros" };
+                let d = running_distros.len().max(1);
                 format!(
-                    "WSL2 active ({distros} {distro_word}) · {} containers · {} Linux processes",
+                    "WSL2 ({d} 个发行版) · {} 个容器 · {} 个进程",
                     stats.total_containers, stats.wsl_processes
                 )
             }
-            WslHostStatus::Sleeping => {
-                "Zero-Wake Mode active · vmmemWSL idle (0 wsl.exe calls)".to_string()
-            }
-            WslHostStatus::Unavailable => "WSL2 is unavailable on this host".to_string(),
-            WslHostStatus::Error { .. } => {
-                "WSL2 telemetry warning · press F5 to retry".to_string()
-            }
+            WslHostStatus::Sleeping => "零唤醒模式 · 0 次 wsl.exe 调用".to_string(),
+            WslHostStatus::Unavailable => "未检测到 WSL2".to_string(),
+            WslHostStatus::Error { .. } => "WSL2 异常 · 按 F5 重试".to_string(),
         },
     }
 }
 
-fn dot_sep(ui: &mut Ui, p: &RadarPalette) {
-    ui.label(RichText::new("·").size(11.0).color(p.text_muted));
-}
-
-fn vertical_divider(ui: &mut Ui, height: f32, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(1.0, height), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        ui.painter().line_segment(
-            [
-                Pos2::new(rect.center().x, rect.top()),
-                Pos2::new(rect.center().x, rect.bottom()),
-            ],
-            Stroke::new(1.0_f32, color),
-        );
-    }
-}
-
-fn footer_keycap(ui: &mut Ui, label: &str, p: &RadarPalette) {
-    let font = FontId::new(9.8, FontFamily::Monospace);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font, p.text_secondary);
-    let desired = Vec2::new((galley.size().x + 8.0).ceil(), 16.0);
-    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
-
-    if ui.is_rect_visible(rect) {
-        let bg = if p.dark_mode {
-            p.bg_recessed
-        } else {
-            p.surface_raised
-        };
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(4),
-            bg,
-            Stroke::new(1.0_f32, p.border_subtle),
-            StrokeKind::Inside,
-        );
-        ui.painter()
-            .galley(rect.center() - galley.size() * 0.5, galley, p.text_secondary);
-    }
-}
-
-/// Render one `[key] Label` shortcut legend entry inside a `right_to_left` footer strip.
-fn footer_shortcut_item(ui: &mut Ui, key: &str, label: &str, p: &RadarPalette) {
-    let key_font = FontId::new(9.8, FontFamily::Monospace);
-    let label_font = FontId::new(10.6, FontFamily::Proportional);
-    let key_galley = ui
-        .painter()
-        .layout_no_wrap(key.to_string(), key_font, p.text_secondary);
-    let label_galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), label_font, p.text_muted);
-
-    let key_w = (key_galley.size().x + 8.0).ceil();
-    let gap = 4.0;
-    let total_w = key_w + gap + label_galley.size().x;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, 16.0), Sense::hover());
-
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        let key_rect = Rect::from_min_size(rect.min, Vec2::new(key_w, 16.0));
-        let key_bg = if p.dark_mode {
-            p.bg_recessed
-        } else {
-            p.surface_raised
-        };
-        painter.rect(
-            key_rect,
-            CornerRadius::same(4),
-            key_bg,
-            Stroke::new(1.0_f32, p.border_subtle),
-            StrokeKind::Inside,
-        );
-        painter.galley(
-            key_rect.center() - key_galley.size() * 0.5,
-            key_galley,
-            p.text_secondary,
-        );
-        painter.galley(
-            Pos2::new(
-                key_rect.right() + gap,
-                rect.center().y - label_galley.size().y * 0.5,
-            ),
-            label_galley,
-            p.text_muted,
-        );
-    }
-}
-
 fn render_theme_toggle_button(ui: &mut Ui, dark_mode: bool, p: &RadarPalette) -> Response {
-    let desired = Vec2::new(26.0, 22.0);
-    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
-
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
-        let fill = if hovered {
+        let fill = if response.is_pointer_button_down_on() {
+            p.bg_chip_active
+        } else if hovered {
             p.bg_row_hover
-        } else if p.dark_mode {
+        } else {
             p.bg_recessed
-        } else {
-            p.surface_raised
         };
-        let border = if hovered {
-            p.border_focus
-        } else {
-            p.border_subtle
-        };
-        let icon_color = if hovered {
-            if dark_mode {
-                p.amber
-            } else {
-                p.accent_indigo
-            }
+        ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+        let icon_col = if hovered {
+            if dark_mode { p.amber } else { p.accent_indigo }
         } else {
             p.text_secondary
         };
-
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(6),
-            fill,
-            Stroke::new(1.0_f32, border),
-            StrokeKind::Inside,
-        );
-        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(13.0));
-        paint_theme_icon(ui, icon_rect, dark_mode, icon_color);
+        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(15.0));
+        paint_theme_icon(ui, icon_rect, dark_mode, icon_col);
     }
 
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(if dark_mode {
-            "Switch to Daylight Light theme"
+            "切换浅色主题"
         } else {
-            "Switch to Obsidian Dark theme"
+            "切换深色主题"
         })
 }
 
-fn render_wsl_status_pill(ui: &mut Ui, status: &WslHostStatus, p: &RadarPalette) -> bool {
-    let (label, dot_color, accent, tooltip) = match status {
-        WslHostStatus::Active { running_distros } => {
-            let text = match running_distros.as_slice() {
-                [] => "WSL: Active".to_string(),
-                [one] => format!("WSL: {one}"),
-                many => format!("WSL: {} distros", many.len()),
-            };
-            (
-                text,
-                p.emerald,
-                p.teal,
-                "WSL2 is running — click to view WSL processes & containers".to_string(),
-            )
-        }
-        WslHostStatus::Sleeping => (
-            "WSL: Stopped".to_string(),
-            p.text_muted,
-            p.text_muted,
-            "Zero-Wake Mode Active — vmmemWSL is inactive (0 wsl.exe calls)".to_string(),
-        ),
-        WslHostStatus::Unavailable => (
-            "WSL: Unavailable".to_string(),
-            p.text_muted,
-            p.text_muted,
-            "WSL2 is not available on this host".to_string(),
-        ),
-        WslHostStatus::Error { message } => (
-            "WSL: Warning".to_string(),
-            p.amber,
-            p.amber,
-            format!("WSL host warning: {message}"),
-        ),
-    };
-
-    let is_active = matches!(status, WslHostStatus::Active { .. });
-    let (bg, border, fg) = if is_active {
-        p.pill_colors(accent)
-    } else {
-        (p.bg_chip, p.border_subtle, p.text_secondary)
-    };
-
-    let font = FontId::new(11.1, FontFamily::Proportional);
-    let galley = ui.painter().layout_no_wrap(label, font, fg);
-    let desired = Vec2::new((galley.size().x + 24.0).ceil(), 22.0);
-    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
-
-    if ui.is_rect_visible(rect) {
-        let fill = if response.hovered() {
-            blend(bg, accent, 0.16)
-        } else {
-            bg
-        };
-        let stroke_col = if response.hovered() {
-            p.border_focus
-        } else {
-            border
-        };
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(11),
-            fill,
-            Stroke::new(1.0_f32, stroke_col),
-            StrokeKind::Inside,
-        );
-        let dot_pos = Pos2::new(rect.left() + 10.0, rect.center().y);
-        if is_active {
-            ui.painter()
-                .circle_filled(dot_pos, 4.3, dot_color.linear_multiply(0.30));
-        }
-        ui.painter().circle_filled(dot_pos, 2.7, dot_color);
-        ui.painter().galley(
-            Pos2::new(rect.left() + 18.0, rect.center().y - galley.size().y * 0.5),
-            galley,
-            fg,
-        );
-    }
-
-    response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tooltip)
-        .clicked()
+#[derive(Clone, Copy)]
+enum ViewToggleIcon {
+    List,
+    Cards,
+    Tree,
 }
 
-/// Refined `Show System` switch pill with clear visual ON/OFF mini-switch and semantic tint.
-fn render_show_system_toggle(ui: &mut Ui, show_system: bool, p: &RadarPalette) -> Response {
-    let (bg, border, fg) = if show_system {
-        p.pill_colors(p.amber)
-    } else {
-        (p.bg_chip, p.border_subtle, p.text_secondary)
-    };
-
-    let label = "Show System";
-    let font = FontId::new(11.5, FontFamily::Proportional);
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
-    let switch_w = 20.0_f32;
-    let switch_h = 11.0_f32;
-    let desired = Vec2::new((galley.size().x + switch_w + 22.0).ceil(), 26.0);
-    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
-
-    if ui.is_rect_visible(rect) {
-        let hovered = response.hovered();
-        let fill = if hovered {
-            blend(bg, if show_system { p.amber } else { p.accent_sky }, 0.14)
-        } else {
-            bg
-        };
-        let stroke_col = if hovered {
-            if show_system {
-                p.amber
-            } else {
-                p.border_focus
+fn paint_view_toggle_icon(ui: &Ui, center: Pos2, kind: ViewToggleIcon, col: Color32) {
+    let painter = ui.painter();
+    let stroke = Stroke::new(1.3_f32, col);
+    match kind {
+        ViewToggleIcon::List => {
+            for dy in [-3.2_f32, 0.0, 3.2] {
+                painter.line_segment(
+                    [
+                        Pos2::new(center.x - 4.5, center.y + dy),
+                        Pos2::new(center.x + 4.5, center.y + dy),
+                    ],
+                    stroke,
+                );
             }
-        } else {
-            border
-        };
-
-        let painter = ui.painter();
-        painter.rect(
-            rect,
-            CornerRadius::same(6),
-            fill,
-            Stroke::new(1.0_f32, stroke_col),
-            StrokeKind::Inside,
-        );
-
-        // Mini switch track + thumb
-        let track_rect = Rect::from_min_size(
-            Pos2::new(rect.left() + 8.0, rect.center().y - switch_h * 0.5),
-            Vec2::new(switch_w, switch_h),
-        );
-        let track_fill = if show_system { p.amber } else { p.track_bg };
-        painter.rect_filled(track_rect, CornerRadius::same(6), track_fill);
-
-        let thumb_r = 3.6_f32;
-        let thumb_x = if show_system {
-            track_rect.right() - thumb_r - 2.0
-        } else {
-            track_rect.left() + thumb_r + 2.0
-        };
-        let thumb_color = if show_system {
-            Color32::WHITE
-        } else {
-            p.text_muted
-        };
-        painter.circle_filled(Pos2::new(thumb_x, track_rect.center().y), thumb_r, thumb_color);
-
-        painter.galley(
-            Pos2::new(
-                track_rect.right() + 7.0,
-                rect.center().y - galley.size().y * 0.5,
-            ),
-            galley,
-            fg,
-        );
+        }
+        ViewToggleIcon::Cards => {
+            for (ox, oy) in [(-4.4, -4.4), (0.8, -4.4), (-4.4, 0.8), (0.8, 0.8)] {
+                let r = Rect::from_min_size(Pos2::new(center.x + ox, center.y + oy), Vec2::splat(3.6));
+                painter.rect_stroke(r, CornerRadius::same(1), stroke, StrokeKind::Inside);
+            }
+        }
+        ViewToggleIcon::Tree => {
+            let v_x = center.x - 3.2;
+            painter.line_segment(
+                [Pos2::new(v_x, center.y - 4.2), Pos2::new(v_x, center.y + 3.2)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(v_x, center.y - 1.2), Pos2::new(center.x + 4.2, center.y - 1.2)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(v_x, center.y + 3.2), Pos2::new(center.x + 4.2, center.y + 3.2)],
+                stroke,
+            );
+            painter.circle_filled(Pos2::new(v_x, center.y - 4.2), 1.4, col);
+        }
     }
-
-    response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(if show_system {
-            "System noise is visible — click to restore Smart Dev Filter"
-        } else {
-            "Smart Filter active (OS noise hidden) — click to show system processes"
-        })
 }
 
-/// Compact fixed-size `Flat | Tree` segmented control (never expands in `right_to_left` rows).
-fn render_view_mode_toggle(ui: &mut Ui, mode: &mut ViewMode, p: &RadarPalette) {
-    let font = FontId::new(11.4, FontFamily::Proportional);
-    let flat_selected = *mode == ViewMode::FlatList;
-    let tree_selected = *mode == ViewMode::ProcessTree;
+fn render_view_mode_toggle(
+    ui: &mut Ui,
+    mode: &mut ViewMode,
+    include_tree: bool,
+    p: &RadarPalette,
+) {
+    let font = FontId::new(12.5, FontFamily::Proportional);
+    let list_selected =
+        *mode == ViewMode::FlatList || (!include_tree && *mode == ViewMode::ProcessTree);
+    let cards_selected = *mode == ViewMode::Cards;
+    let tree_selected = include_tree && *mode == ViewMode::ProcessTree;
 
-    let active_fg = p.text_primary;
-    let flat_fg = if flat_selected {
-        active_fg
+    let fg_for = |sel: bool| if sel { p.text_primary } else { p.text_muted };
+
+    let list_fg = fg_for(list_selected);
+    let cards_fg = fg_for(cards_selected);
+    let tree_fg = fg_for(tree_selected);
+
+    let list_g = ui.painter().layout_no_wrap("列表".into(), font.clone(), list_fg);
+    let cards_g = ui.painter().layout_no_wrap("卡片".into(), font.clone(), cards_fg);
+    let tree_g = if include_tree {
+        Some(ui.painter().layout_no_wrap("树形".into(), font, tree_fg))
     } else {
-        p.text_muted
-    };
-    let tree_fg = if tree_selected {
-        active_fg
-    } else {
-        p.text_muted
+        None
     };
 
-    let flat_galley = ui
-        .painter()
-        .layout_no_wrap("Flat".to_string(), font.clone(), flat_fg);
-    let tree_galley = ui
-        .painter()
-        .layout_no_wrap("Tree".to_string(), font, tree_fg);
+    let icon_pad = 15.0_f32;
+    let seg_pad = 13.0_f32;
+    let list_w = (list_g.size().x + icon_pad + seg_pad).ceil();
+    let cards_w = (cards_g.size().x + icon_pad + seg_pad).ceil();
+    let tree_w = tree_g
+        .as_ref()
+        .map_or(0.0, |g| (g.size().x + icon_pad + seg_pad).ceil());
 
-    let flat_w = (flat_galley.size().x + 16.0).ceil();
-    let tree_w = (tree_galley.size().x + 16.0).ceil();
-    let pad = 2.5_f32;
+    let pad = 3.0_f32;
     let gap = 2.0_f32;
-    let total_w = (pad * 2.0 + flat_w + gap + tree_w).ceil();
-    let total_h = 26.0_f32;
+    let total_w = if include_tree {
+        (pad * 2.0 + list_w + cards_w + tree_w + gap * 2.0).ceil()
+    } else {
+        (pad * 2.0 + list_w + cards_w + gap).ceil()
+    };
+    let total_h = 32.0_f32;
+    let seg_h = total_h - pad * 2.0;
 
     let (outer_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::hover());
 
-    let flat_rect = Rect::from_min_size(
+    let list_rect = Rect::from_min_size(
         Pos2::new(outer_rect.left() + pad, outer_rect.top() + pad),
-        Vec2::new(flat_w, total_h - pad * 2.0),
+        Vec2::new(list_w, seg_h),
+    );
+    let cards_rect = Rect::from_min_size(
+        Pos2::new(list_rect.right() + gap, outer_rect.top() + pad),
+        Vec2::new(cards_w, seg_h),
     );
     let tree_rect = Rect::from_min_size(
-        Pos2::new(flat_rect.right() + gap, outer_rect.top() + pad),
-        Vec2::new(tree_w, total_h - pad * 2.0),
+        Pos2::new(cards_rect.right() + gap, outer_rect.top() + pad),
+        Vec2::new(tree_w, seg_h),
     );
 
-    let flat_resp = ui
-        .interact(flat_rect, ui.id().with("radar_view_flat"), Sense::click())
+    let list_resp = ui
+        .interact(list_rect, ui.id().with("radar_view_flat"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Flat sortable process table");
-    let tree_resp = ui
-        .interact(tree_rect, ui.id().with("radar_view_tree"), Sense::click())
+        .on_hover_text("紧凑条形列表布局");
+    let cards_resp = ui
+        .interact(cards_rect, ui.id().with("radar_view_cards"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Parent-child process tree with subtree memory");
+        .on_hover_text("多列卡片概览布局");
+    let tree_resp = if include_tree {
+        Some(
+            ui.interact(tree_rect, ui.id().with("radar_view_tree"), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("父子进程层级树"),
+        )
+    } else {
+        None
+    };
 
-    if flat_resp.clicked() {
+    if list_resp.clicked() {
         *mode = ViewMode::FlatList;
     }
-    if tree_resp.clicked() {
+    if cards_resp.clicked() {
+        *mode = ViewMode::Cards;
+    }
+    if tree_resp.as_ref().is_some_and(Response::clicked) {
         *mode = ViewMode::ProcessTree;
     }
 
     if ui.is_rect_visible(outer_rect) {
         let painter = ui.painter();
-        let track_fill = if p.dark_mode {
-            p.bg_recessed
-        } else {
+        painter.rect_filled(outer_rect, CornerRadius::same(8), p.bg_recessed);
+
+        let active_fill = if p.dark_mode {
             p.surface_raised
-        };
-        painter.rect(
-            outer_rect,
-            CornerRadius::same(6),
-            track_fill,
-            Stroke::new(1.0_f32, p.border_subtle),
-            StrokeKind::Inside,
-        );
-
-        let active_pill_fill = if p.dark_mode {
-            p.bg_chip_active
         } else {
-            p.bg_elevated
+            p.bg_canvas
         };
-        let active_pill_border = if p.dark_mode {
-            blend(p.border_strong, p.accent_sky, 0.35)
+        let active_stroke = if p.dark_mode {
+            Stroke::NONE
         } else {
-            p.border
+            Stroke::new(1.0_f32, p.border_subtle)
         };
 
-        // Flat segment
-        if flat_selected {
-            painter.rect(
-                flat_rect,
-                CornerRadius::same(4),
-                active_pill_fill,
-                Stroke::new(1.0_f32, active_pill_border),
-                StrokeKind::Inside,
+        let paint_seg = |rect: Rect,
+                         selected: bool,
+                         hovered: bool,
+                         kind: ViewToggleIcon,
+                         galley: std::sync::Arc<egui::Galley>,
+                         fg: Color32| {
+            if selected {
+                painter.rect(
+                    rect,
+                    CornerRadius::same(6),
+                    active_fill,
+                    active_stroke,
+                    StrokeKind::Inside,
+                );
+            } else if hovered {
+                painter.rect_filled(rect, CornerRadius::same(6), p.bg_row_hover);
+            }
+            let content_w = 11.0 + 4.0 + galley.size().x;
+            let start_x = rect.center().x - content_w * 0.5;
+            paint_view_toggle_icon(
+                ui,
+                Pos2::new(start_x + 5.5, rect.center().y),
+                kind,
+                if selected { p.accent_sky } else { fg },
             );
-        } else if flat_resp.hovered() {
-            painter.rect_filled(flat_rect, CornerRadius::same(4), p.bg_row_hover);
-        }
-        painter.galley(
-            flat_rect.center() - flat_galley.size() * 0.5,
-            flat_galley,
-            flat_fg,
-        );
+            painter.galley(
+                Pos2::new(start_x + 15.0, rect.center().y - galley.size().y * 0.5),
+                galley,
+                fg,
+            );
+        };
 
-        // Tree segment
-        if tree_selected {
-            painter.rect(
+        paint_seg(
+            list_rect,
+            list_selected,
+            list_resp.hovered(),
+            ViewToggleIcon::List,
+            list_g,
+            list_fg,
+        );
+        paint_seg(
+            cards_rect,
+            cards_selected,
+            cards_resp.hovered(),
+            ViewToggleIcon::Cards,
+            cards_g,
+            cards_fg,
+        );
+        if let (Some(g), Some(resp)) = (tree_g, tree_resp) {
+            paint_seg(
                 tree_rect,
-                CornerRadius::same(4),
-                active_pill_fill,
-                Stroke::new(1.0_f32, active_pill_border),
-                StrokeKind::Inside,
+                tree_selected,
+                resp.hovered(),
+                ViewToggleIcon::Tree,
+                g,
+                tree_fg,
             );
-        } else if tree_resp.hovered() {
-            painter.rect_filled(tree_rect, CornerRadius::same(4), p.bg_row_hover);
         }
-        painter.galley(
-            tree_rect.center() - tree_galley.size() * 0.5,
-            tree_galley,
-            tree_fg,
-        );
     }
 }
 
 fn render_live_pause_toggle(ui: &mut Ui, paused: bool, p: &RadarPalette) -> Response {
-    let (label, dot_col, accent) = if paused {
-        ("Paused", p.amber, p.amber)
+    let (label, dot_col) = if paused {
+        ("已暂停", p.amber)
     } else {
-        ("Live", p.emerald, p.emerald)
+        ("实时", p.emerald)
     };
-    let (bg, border, fg) = if paused {
-        p.pill_colors(accent)
-    } else {
-        (p.bg_chip, p.border_subtle, p.text_primary)
-    };
-
-    let font = FontId::new(11.5, FontFamily::Proportional);
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
-    let desired = Vec2::new((galley.size().x + 26.0).ceil(), 26.0);
+    let fg = if paused { p.amber } else { p.text_secondary };
+    let font = FontId::new(12.5, FontFamily::Proportional);
+    let g = ui.painter().layout_no_wrap(label.into(), font, fg);
+    let desired = Vec2::new((g.size().x + 28.0).ceil(), 32.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
 
     if ui.is_rect_visible(rect) {
-        let fill = if response.hovered() {
-            blend(bg, accent, 0.14)
+        let hovered = response.hovered();
+        let fill = if paused {
+            blend(p.bg_canvas, p.amber, if p.dark_mode { 0.12 } else { 0.09 })
+        } else if hovered {
+            p.bg_row_hover
         } else {
-            bg
+            p.bg_recessed
         };
-        let stroke_col = if response.hovered() { accent } else { border };
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(6),
-            fill,
-            Stroke::new(1.0_f32, stroke_col),
-            StrokeKind::Inside,
-        );
-        let dot_pos = Pos2::new(rect.left() + 10.5, rect.center().y);
+        ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+
+        let dot_pos = Pos2::new(rect.left() + 12.0, rect.center().y);
         if !paused {
             ui.painter()
-                .circle_filled(dot_pos, 4.3, dot_col.linear_multiply(0.28));
+                .circle_filled(dot_pos, 4.5, dot_col.linear_multiply(0.24));
         }
-        ui.painter().circle_filled(dot_pos, 2.7, dot_col);
+        ui.painter().circle_filled(dot_pos, 2.8, dot_col);
         ui.painter().galley(
-            Pos2::new(rect.left() + 19.0, rect.center().y - galley.size().y * 0.5),
-            galley,
-            fg,
+            Pos2::new(rect.left() + 20.0, rect.center().y - g.size().y * 0.5),
+            g,
+            if hovered { p.text_primary } else { fg },
         );
     }
 
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(if paused {
-            "Snapshot polling is paused — click to resume live updates"
+            "实时采集已暂停 — 点击恢复"
         } else {
-            "Live updates active — click to pause table while inspecting"
+            "实时采集中 — 点击暂停"
         })
 }
 
-/// Crisp `Refresh` button with vector circular-arrow icon and label.
-fn render_refresh_button(ui: &mut Ui, p: &RadarPalette) -> Response {
-    let font = FontId::new(11.5, FontFamily::Proportional);
-    let galley = ui
-        .painter()
-        .layout_no_wrap("Refresh".to_string(), font, p.text_primary);
-    let icon_w = 12.0_f32;
-    let desired = Vec2::new((galley.size().x + icon_w + 22.0).ceil(), 26.0);
-    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+fn render_refresh_icon_button(ui: &mut Ui, p: &RadarPalette) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
 
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
-        let pressed = response.is_pointer_button_down_on();
-        let fill = if pressed {
+        let fill = if response.is_pointer_button_down_on() {
             p.bg_chip_active
         } else if hovered {
             p.bg_row_hover
         } else {
-            p.bg_chip
+            p.bg_recessed
         };
-        let border = if hovered {
-            p.border_focus
-        } else {
-            p.border_subtle
-        };
+        ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
         let icon_col = if hovered {
-            p.accent_sky
+            p.text_primary
         } else {
             p.text_secondary
         };
-
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(6),
-            fill,
-            Stroke::new(1.0_f32, border),
-            StrokeKind::Inside,
-        );
-
-        let icon_center = Pos2::new(rect.left() + 13.5, rect.center().y);
-        paint_refresh_icon(ui, icon_center, 4.4, icon_col);
-
-        ui.painter().galley(
-            Pos2::new(rect.left() + 23.0, rect.center().y - galley.size().y * 0.5),
-            galley,
-            p.text_primary,
-        );
+        paint_refresh_icon(ui, rect.center(), 5.5, icon_col);
     }
 
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Refresh snapshot now (F5 / Ctrl+R)")
+        .on_hover_text("立即刷新 (F5 / Ctrl+R)")
 }
 
-/// Paint a crisp minimalist circular refresh arrow centered at `center`.
 fn paint_refresh_icon(ui: &Ui, center: Pos2, radius: f32, color: Color32) {
     let painter = ui.painter();
     let end_angle = -std::f32::consts::FRAC_PI_4;
@@ -1093,256 +1531,127 @@ fn paint_refresh_icon(ui: &Ui, center: Pos2, radius: f32, color: Color32) {
             Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin())
         })
         .collect();
-    painter.add(Shape::line(pts, Stroke::new(1.35_f32, color)));
+    painter.add(Shape::line(pts, Stroke::new(1.45_f32, color)));
 
-    // Arrowhead at the leading top-right tip pointing clockwise toward the open gap
     let tip = Pos2::new(
         center.x + radius * end_angle.cos(),
         center.y + radius * end_angle.sin(),
     );
-    let wing_a = Pos2::new(tip.x - 3.2, tip.y - 0.3);
-    let wing_b = Pos2::new(tip.x + 0.3, tip.y - 3.2);
-    painter.line_segment([tip, wing_a], Stroke::new(1.35_f32, color));
-    painter.line_segment([tip, wing_b], Stroke::new(1.35_f32, color));
+    let wing_a = Pos2::new(tip.x - 3.6, tip.y - 0.3);
+    let wing_b = Pos2::new(tip.x + 0.3, tip.y - 3.6);
+    painter.line_segment([tip, wing_a], Stroke::new(1.45_f32, color));
+    painter.line_segment([tip, wing_b], Stroke::new(1.45_f32, color));
 }
 
-/// Fixed-height Raycast-style command search input filling the remaining width in Row 2.
 fn render_search_box(ui: &mut Ui, state: &mut RadarUiState, width: f32, p: &RadarPalette) {
     let id = search_input_id();
     let is_focused = ui.ctx().memory(|m| m.has_focus(id));
-    let box_w = width.max(160.0);
-    let box_h = 26.0;
+    let box_w = width.max(120.0);
+    let box_h = 34.0;
 
-    let (outer_rect, outer_resp) = ui.allocate_exact_size(Vec2::new(box_w, box_h), Sense::hover());
+    let (outer_rect, outer_resp) = ui.allocate_exact_size(Vec2::new(box_w, box_h), Sense::click());
     if ui.is_rect_visible(outer_rect) {
         let painter = ui.painter();
-        let bg = if p.dark_mode {
-            p.bg_recessed
-        } else {
-            p.surface_raised
-        };
-
-        // Crisp focus halo when search input has keyboard focus
-        if is_focused {
-            let halo = Color32::from_rgba_unmultiplied(
-                p.border_focus.r(),
-                p.border_focus.g(),
-                p.border_focus.b(),
-                if p.dark_mode { 52 } else { 38 },
-            );
-            painter.rect_stroke(
-                outer_rect.expand(1.0),
-                CornerRadius::same(8),
-                Stroke::new(2.0_f32, halo),
-                StrokeKind::Inside,
-            );
-        }
-
         let border_col = if is_focused {
             p.border_focus
         } else if outer_resp.hovered() {
-            p.border_strong
+            p.border
         } else {
             p.border_subtle
         };
         painter.rect(
             outer_rect,
-            CornerRadius::same(7),
-            bg,
-            Stroke::new(if is_focused { 1.25_f32 } else { 1.0_f32 }, border_col),
+            CornerRadius::same(8),
+            p.bg_recessed,
+            Stroke::new(if is_focused { 1.35_f32 } else { 1.0_f32 }, border_col),
             StrokeKind::Inside,
         );
     }
 
     let inner_rect = Rect::from_min_max(
-        Pos2::new(outer_rect.left() + 9.0, outer_rect.top() + 2.0),
-        Pos2::new(outer_rect.right() - 7.0, outer_rect.bottom() - 2.0),
+        Pos2::new(outer_rect.left() + 10.0, outer_rect.top() + 2.0),
+        Pos2::new(outer_rect.right() - 8.0, outer_rect.bottom() - 2.0),
     );
     let mut child_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(inner_rect)
             .layout(Layout::left_to_right(Align::Center)),
     );
-    child_ui.spacing_mut().item_spacing.x = 6.0;
+    child_ui.spacing_mut().item_spacing.x = 7.0;
 
     paint_search_icon(
         &mut child_ui,
-        13.5,
-        if is_focused {
-            p.accent_sky
-        } else {
-            p.text_muted
-        },
+        14.0,
+        if is_focused { p.accent_sky } else { p.text_muted },
     );
 
-    let accessory_w = 24.0;
-    let edit_w = (child_ui.available_width() - accessory_w - 6.0).max(80.0);
+    let has_query = !state.filter.query.is_empty();
+    let show_keycap = !has_query && box_w >= 180.0;
+    let accessory_w = if has_query || show_keycap { 24.0 } else { 0.0 };
+    let edit_w = (child_ui.available_width()
+        - accessory_w
+        - if accessory_w > 0.0 { 7.0 } else { 0.0 })
+        .max(72.0);
 
     let edit = TextEdit::singleline(&mut state.filter.query)
         .id(id)
         .frame(false)
         .margin(Margin::ZERO)
-        .font(FontId::new(12.2, FontFamily::Proportional))
+        .font(FontId::new(13.5, FontFamily::Proportional))
         .desired_width(edit_w)
         .hint_text(
-            RichText::new("Search processes, :port, pid:, cwd, wsl:...")
-                .size(12.0)
+            RichText::new("搜索应用、项目或 :端口...")
+                .size(13.5)
                 .color(p.text_muted),
         );
     let resp = child_ui.add(edit);
 
-    if state.focus_search_requested {
+    if state.focus_search_requested || outer_resp.clicked() {
         resp.request_focus();
         state.focus_search_requested = false;
     }
 
-    child_ui.allocate_ui_with_layout(
-        Vec2::new(child_ui.available_width().max(accessory_w), box_h - 4.0),
-        Layout::right_to_left(Align::Center),
-        |ui| {
-            if !state.filter.query.is_empty() {
-                let (clear_rect, clear_resp) =
-                    ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
-                if ui.is_rect_visible(clear_rect) {
-                    if clear_resp.hovered() {
-                        ui.painter().rect_filled(
-                            clear_rect,
-                            CornerRadius::same(4),
-                            p.bg_row_hover,
+    if has_query || show_keycap {
+        child_ui.allocate_ui_with_layout(
+            Vec2::new(child_ui.available_width().max(accessory_w), box_h - 4.0),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                if has_query {
+                    let (clear_rect, clear_resp) =
+                        ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                    if ui.is_rect_visible(clear_rect) {
+                        if clear_resp.hovered() {
+                            ui.painter()
+                                .rect_filled(clear_rect, CornerRadius::same(5), p.bg_row_hover);
+                        }
+                        ui.painter().text(
+                            clear_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "×",
+                            FontId::new(14.5, FontFamily::Proportional),
+                            if clear_resp.hovered() {
+                                p.text_primary
+                            } else {
+                                p.text_secondary
+                            },
                         );
                     }
-                    ui.painter().text(
-                        clear_rect.center(),
-                        Align2::CENTER_CENTER,
-                        "×",
-                        FontId::new(13.0, FontFamily::Proportional),
-                        if clear_resp.hovered() {
-                            p.text_primary
-                        } else {
-                            p.text_secondary
-                        },
-                    );
+                    if clear_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("清空搜索 (Esc)")
+                        .clicked()
+                    {
+                        state.filter.query.clear();
+                        resp.request_focus();
+                    }
+                } else {
+                    keycap(ui, "/", p);
                 }
-                if clear_resp
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Clear search (Esc)")
-                    .clicked()
-                {
-                    state.filter.query.clear();
-                    resp.request_focus();
-                }
-            } else {
-                keycap(ui, "/", p);
-            }
-        },
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_tab_button(
-    ui: &mut Ui,
-    shortcut: &str,
-    label: &str,
-    badge: &str,
-    active: bool,
-    accent: Color32,
-    p: &RadarPalette,
-    on_click: impl FnOnce(),
-) {
-    let text_col = if active {
-        p.text_primary
-    } else {
-        p.text_secondary
-    };
-    let font = FontId::new(12.5, FontFamily::Proportional);
-    let label_galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font, text_col);
-    let badge_font = FontId::new(10.3, FontFamily::Monospace);
-    let (pill_bg, _, pill_fg) = p.pill_colors(accent);
-    let badge_fg = if active { pill_fg } else { p.text_muted };
-    let badge_galley = ui
-        .painter()
-        .layout_no_wrap(badge.to_string(), badge_font, badge_fg);
-
-    let badge_w = (badge_galley.size().x + 11.0).ceil();
-    let total_w = (19.0 + label_galley.size().x + 7.0 + badge_w + 11.0).ceil();
-    let desired = Vec2::new(total_w, 30.0);
-    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
-
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        if response.hovered() && !active {
-            painter.rect_filled(
-                Rect::from_min_max(
-                    Pos2::new(rect.left(), rect.top() + 3.0),
-                    Pos2::new(rect.right(), rect.bottom() - 3.0),
-                ),
-                CornerRadius::same(6),
-                p.bg_row_hover,
-            );
-        }
-
-        // Subtle shortcut digit
-        painter.text(
-            Pos2::new(rect.left() + 8.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            shortcut,
-            FontId::new(10.2, FontFamily::Monospace),
-            if active {
-                p.text_secondary
-            } else {
-                p.text_muted
             },
         );
-
-        // Tab title
-        let label_x = rect.left() + 19.0;
-        painter.galley(
-            Pos2::new(label_x, rect.center().y - label_galley.size().y * 0.5),
-            label_galley.clone(),
-            text_col,
-        );
-
-        // Numeric badge pill
-        let badge_x = label_x + label_galley.size().x + 7.0;
-        let badge_rect = Rect::from_min_size(
-            Pos2::new(badge_x, rect.center().y - 8.5),
-            Vec2::new(badge_w, 17.0),
-        );
-        let badge_bg = if active {
-            pill_bg
-        } else if p.dark_mode {
-            p.surface_raised
-        } else {
-            p.bg_chip
-        };
-        painter.rect_filled(badge_rect, CornerRadius::same(8), badge_bg);
-        painter.galley(
-            badge_rect.center() - badge_galley.size() * 0.5,
-            badge_galley,
-            badge_fg,
-        );
-
-        // Crisp 2px active bottom indicator bar
-        if active {
-            let bar_rect = Rect::from_min_max(
-                Pos2::new(rect.left() + 6.0, rect.bottom() - 2.0),
-                Pos2::new(rect.right() - 6.0, rect.bottom()),
-            );
-            painter.rect_filled(bar_rect, CornerRadius::same(1), accent);
-        }
-    }
-
-    if response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
-    {
-        on_click();
     }
 }
 
-/// Paint a small status dot for reuse in sub-headers.
 #[allow(dead_code)]
 pub fn status_dot_inline(ui: &mut Ui, color: Color32, halo: bool) {
     paint_status_dot(ui, color, halo);
@@ -1382,19 +1691,37 @@ mod tests {
         }
 
         let header_h = avail.top();
+        let sidebar_w = avail.left();
         let footer_h = screen.bottom() - avail.bottom();
         assert!(
-            (98.0..=112.0).contains(&header_h),
-            "expected tight header in 98..=112px, got {header_h:.1}px"
+            (48.0..=58.0).contains(&header_h),
+            "expected unified 52px top command bar, got {header_h:.1}px"
         );
         assert!(
-            (24.0..=28.0).contains(&footer_h),
-            "expected sleek ~26px footer, got {footer_h:.1}px"
+            (186.0..=198.0).contains(&sidebar_w),
+            "expected 192px left sidebar, got {sidebar_w:.1}px"
         );
         assert!(
-            avail.height() >= 640.0,
-            "expected central panel height >= 640px, got {:.1}px",
+            (26.0..=32.0).contains(&footer_h),
+            "expected quiet ~28px footer, got {footer_h:.1}px"
+        );
+        assert!(
+            avail.height() >= 690.0,
+            "expected spacious central panel >= 690px, got {:.1}px",
             avail.height()
         );
+
+        state.set_sidebar_open(false);
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                let _ = state.show_frame(ctx, &snap);
+                avail = ctx.available_rect();
+            });
+        }
+        assert_eq!(avail.left(), 0.0, "expected collapsed sidebar avail.left() == 0.0");
     }
 }

@@ -30,76 +30,41 @@ pub fn normalize_windows_path(path: &str) -> String {
 
 /// Fast-path (zero-syscall) trust classification for inbox Windows system directories.
 ///
-/// Returns `Some(TrustInfo)` for known OS-protected paths (`System32`, `SysWOW64`, `SystemApps`,
-/// `WinSxS`, `Servicing`, `ImmersiveControlPanel`, `explorer.exe`, Windows Defender), or `None`
-/// when full Authenticode / version inspection is appropriate.
+/// Returns `Some(TrustInfo)` strictly for OS-protected root paths (`System32`, `SysWOW64`,
+/// `SystemApps`, `WinSxS`, `Servicing`, `ImmersiveControlPanel`, `explorer.exe`, Defender),
+/// rejecting relative/UNC/traversal paths and user-controlled directories.
 pub fn classify_path_fast(exe_path: &str, system_root: Option<&str>) -> Option<TrustInfo> {
-    let norm = normalize_windows_path(exe_path);
-    if norm.is_empty() {
-        return None;
-    }
-
-    if let Some(root) = system_root {
-        let norm_root = normalize_windows_path(root);
-        let root_clean = norm_root.trim_end_matches('\\');
-        if !root_clean.is_empty() {
-            const ROOT_SUBDIRS: &[&str] = &[
-                r"\system32\",
-                r"\syswow64\",
-                r"\systemapps\",
-                r"\winsxs\",
-                r"\servicing\",
-                r"\immersivecontrolpanel\",
-            ];
-            for sub in ROOT_SUBDIRS {
-                if norm.starts_with(&format!("{root_clean}{sub}")) {
-                    return Some(TrustInfo {
-                        trust: TrustStatus::MicrosoftSigned,
-                        signer: Some("Microsoft Windows".to_string()),
-                        description: None,
-                    });
-                }
-            }
-            if norm == format!(r"{root_clean}\explorer.exe") {
-                return Some(TrustInfo {
-                    trust: TrustStatus::MicrosoftSigned,
-                    signer: Some("Microsoft Windows".to_string()),
-                    description: None,
-                });
-            }
-        }
-    }
-
-    const SYSTEM_MARKERS: &[&str] = &[
-        r"\windows\system32\",
-        r"\windows\syswow64\",
-        r"\windows\systemapps\",
-        r"\windows\winsxs\",
-        r"\windows\servicing\",
-        r"\windows\immersivecontrolpanel\",
-        r"\windows\explorer.exe",
-        r"\programdata\microsoft\windows defender\",
-        r"\program files\windows defender\",
-    ];
-
-    if SYSTEM_MARKERS.iter().any(|marker| norm.contains(marker)) {
-        return Some(TrustInfo {
+    if radar_core::is_windows_system_exe_path(exe_path, system_root, false) {
+        Some(TrustInfo {
             trust: TrustStatus::MicrosoftSigned,
             signer: Some("Microsoft Windows".to_string()),
             description: None,
-        });
+        })
+    } else {
+        None
     }
-
-    None
 }
 
-/// Returns `true` if a signer display name or `CompanyName` identifies Microsoft.
+/// Returns `true` strictly when an Authenticode signer Subject identifies Microsoft.
 pub fn is_microsoft_publisher(publisher: &str) -> bool {
-    let lower = publisher.trim().to_ascii_lowercase();
-    lower.contains("microsoft corporation")
-        || lower.contains("microsoft windows")
-        || lower == "microsoft"
-        || lower.starts_with("microsoft ")
+    matches!(
+        publisher.trim().to_ascii_lowercase().as_str(),
+        "microsoft corporation"
+            | "microsoft windows"
+            | "microsoft windows publisher"
+            | "microsoft windows hardware compatibility publisher"
+            | "microsoft"
+    )
+}
+
+/// Derive trust status solely from a cryptographically verified signer display name
+/// (never from untrusted PE `VS_VERSIONINFO` resource strings such as `CompanyName`).
+pub fn classify_verified_trust(cert_signer: Option<&str>) -> TrustStatus {
+    if cert_signer.is_some_and(is_microsoft_publisher) {
+        TrustStatus::MicrosoftSigned
+    } else {
+        TrustStatus::VerifiedVendor
+    }
 }
 
 /// Cross-platform pure cache helper for unit testing and shared lookup logic.
@@ -193,15 +158,19 @@ mod win_impl {
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
     };
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 
     use super::{
-        classify_path_fast, is_microsoft_publisher, normalize_windows_path, slice_within_buffer,
+        classify_path_fast, classify_verified_trust, normalize_windows_path, slice_within_buffer,
         TrustInfo,
     };
     use crate::nt_types::{decode_utf16_slice, decode_utf16le_bytes};
 
     /// Maximum queued unverified paths to bound memory if thousands of short-lived EXEs spawn.
     const MAX_PENDING_PATHS: usize = 512;
+
+    /// Maximum cached verified-trust entries to keep memory bounded over multi-day uptime.
+    const MAX_TRUST_CACHE_ENTRIES: usize = 512;
 
     #[derive(Debug, Default)]
     struct SharedTrustState {
@@ -224,11 +193,25 @@ mod win_impl {
         }
     }
 
+    /// Query the real Windows directory via `GetSystemWindowsDirectoryW` (ignores forged `%SystemRoot%`).
+    pub(crate) fn system_windows_directory() -> Option<String> {
+        let mut buf = [0u16; 260];
+        let len = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+        if len == 0 || (len as usize) >= buf.len() {
+            return None;
+        }
+        let dir = decode_utf16_slice(&buf[..len as usize]);
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
     impl TrustCache {
         pub fn new() -> Self {
-            let system_root = std::env::var("SystemRoot")
-                .or_else(|_| std::env::var("WINDIR"))
-                .ok();
+            let system_root = system_windows_directory().or_else(|| Some(r"C:\Windows".to_string()));
             Self {
                 system_root,
                 state: Arc::new(Mutex::new(SharedTrustState::default())),
@@ -258,6 +241,9 @@ mod win_impl {
             if let Some(fast) = classify_path_fast(&key, self.system_root.as_deref()) {
                 if let Ok(mut state) = self.state.lock() {
                     state.pending.remove(&key);
+                    if state.cache.len() >= MAX_TRUST_CACHE_ENTRIES {
+                        state.cache.clear();
+                    }
                     state.cache.insert(key, fast.clone());
                 }
                 return fast;
@@ -301,6 +287,9 @@ mod win_impl {
                         let info = verify_executable(&raw_path);
                         if let Ok(mut guard) = state.lock() {
                             guard.pending.remove(&key);
+                            if guard.cache.len() >= MAX_TRUST_CACHE_ENTRIES {
+                                guard.cache.clear();
+                            }
                             guard.cache.insert(key, info);
                         }
                     }
@@ -317,8 +306,10 @@ mod win_impl {
     impl Drop for TrustCache {
         fn drop(&mut self) {
             // Closing the channel causes the background worker loop to exit cleanly.
-            self.tx.take();
-            let _ = self.worker.take();
+            // Never block on `worker.join()`: an in-flight `WinVerifyTrust` may take arbitrarily
+            // long, so detach the worker and let it exit once its current call returns.
+            drop(self.tx.take());
+            drop(self.worker.take());
         }
     }
 
@@ -332,22 +323,11 @@ mod win_impl {
 
         let verify_status = verify_authenticode_offline(&wide);
         if verify_status == ERROR_SUCCESS as i32 {
-            let signer = extract_signer_display_name(&wide).or(company_name.clone());
-            let is_ms = signer
-                .as_deref()
-                .map(is_microsoft_publisher)
-                .unwrap_or(false)
-                || company_name
-                    .as_deref()
-                    .map(is_microsoft_publisher)
-                    .unwrap_or(false);
+            let cert_signer = extract_signer_display_name(&wide);
+            let trust = classify_verified_trust(cert_signer.as_deref());
             return TrustInfo {
-                trust: if is_ms {
-                    TrustStatus::MicrosoftSigned
-                } else {
-                    TrustStatus::VerifiedVendor
-                },
-                signer,
+                trust,
+                signer: cert_signer.or(company_name),
                 description: file_description,
             };
         }
@@ -648,6 +628,9 @@ mod win_impl {
 }
 
 #[cfg(windows)]
+pub(crate) use win_impl::system_windows_directory;
+
+#[cfg(windows)]
 pub use win_impl::TrustCache;
 
 #[cfg(test)]
@@ -698,6 +681,28 @@ mod tests {
         assert!(is_microsoft_publisher("Microsoft Windows Publisher"));
         assert!(!is_microsoft_publisher("OpenJS Foundation"));
         assert!(!is_microsoft_publisher("Docker Inc"));
+        assert!(!is_microsoft_publisher("Microsoft Fake Corp"));
+        assert_eq!(
+            classify_verified_trust(Some("Microsoft Corporation")),
+            TrustStatus::MicrosoftSigned
+        );
+        assert_eq!(
+            classify_verified_trust(Some("OpenJS Foundation")),
+            TrustStatus::VerifiedVendor
+        );
+        assert_eq!(classify_verified_trust(None), TrustStatus::VerifiedVendor);
+
+        for spoofed in [
+            r"C:\Users\attacker\windows\system32\payload.exe",
+            r"C:\Windows\System32\..\Users\evil.exe",
+            r"\\evil\c$\windows\system32\payload.exe",
+            r"windows\system32\payload.exe",
+        ] {
+            assert!(
+                classify_path_fast(spoofed, Some(r"C:\Windows")).is_none(),
+                "spoofed/traversal path must not fast-classify as MicrosoftSigned: {spoofed}"
+            );
+        }
 
         let mut cache = PureTrustCache::new(Some(r"C:\Windows".into()));
         let hit1 = cache

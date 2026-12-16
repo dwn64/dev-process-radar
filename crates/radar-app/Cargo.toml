@@ -3,21 +3,31 @@ name = "radar-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "eframe desktop application entrypoint, tray icon, global hotkey, and polling runtime."
+description = "Desktop application entrypoint, native Windows shell, and polling runtime."
 
 [dependencies]
 radar-core = { workspace = true }
 radar-ui = { workspace = true }
 radar-win = { workspace = true }
 radar-wsl-host = { workspace = true }
-eframe = { workspace = true }
 egui = { workspace = true }
 crossbeam-channel = { workspace = true }
 
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+eframe = { workspace = true }
+
 [target.'cfg(target_os = "windows")'.dependencies]
-tray-icon = { workspace = true }
-global-hotkey = { workspace = true }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_HiDpi",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_System_LibraryLoader",
 ] }

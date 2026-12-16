@@ -57,13 +57,18 @@ pub fn kill_process(
     let sig_name = if force { "SIGKILL" } else { "SIGTERM" };
 
     if !tree {
-        return match send_signal(pid, sig) {
+        return match send_signal_verified(pid, start_time_ticks, sig) {
             Ok(()) => KillOutcome {
                 ok: true,
                 message: format!("Sent {sig_name} to PID {pid}"),
                 affected_pids: vec![pid],
             },
-            Err(err) => KillOutcome {
+            Err(SignalError::Reused(msg) | SignalError::NotFound(msg)) => KillOutcome {
+                ok: false,
+                message: msg,
+                affected_pids: Vec::new(),
+            },
+            Err(SignalError::Io(err)) => KillOutcome {
                 ok: false,
                 message: format!("Failed to send {sig_name} to PID {pid}: {err}"),
                 affected_pids: Vec::new(),
@@ -71,17 +76,32 @@ pub fn kill_process(
         };
     }
 
-    // Tree kill: snapshot processes, construct namespace-isolated tree, signal bottom-up.
+    // Tree kill: snapshot processes, re-verify tree root identity against original caller
+    // `start_time_ticks` so PID reuse between initial check and `/proc` walk cannot switch
+    // to a new process's tree, then signal bottom-up.
     let mut collector = ProcCollector::new(distro);
     let processes = collector.collect_processes();
+    let Some(root_proc) = processes.iter().find(|p| p.pid == pid) else {
+        return KillOutcome {
+            ok: false,
+            message: format!("PID {pid} no longer exists"),
+            affected_pids: Vec::new(),
+        };
+    };
+    if start_time_ticks != 0 && root_proc.start_time_ticks != start_time_ticks {
+        return KillOutcome {
+            ok: false,
+            message: format!(
+                "PID {pid} was reused before tree build (expected starttime={start_time_ticks}, actual={}); aborted",
+                root_proc.start_time_ticks
+            ),
+            affected_pids: Vec::new(),
+        };
+    }
+
     let ptree = ProcessTree::build(&processes);
     let origin = ProcessOrigin::Wsl(distro.to_string());
-    let mut targets = ptree.descendants_postorder(&origin, pid);
-
-    if targets.is_empty() {
-        // Fallback to single target if it vanished/reappeared between calls.
-        targets.push(radar_core::ProcessIdentity::new(origin, pid, start_time_ticks));
-    }
+    let targets = ptree.descendants_postorder(&origin, pid);
 
     let mut affected = Vec::new();
     let mut errors = Vec::new();
@@ -90,21 +110,16 @@ pub fn kill_process(
         if ident.pid <= 1 || ident.pid == self_pid || ident.pid > i32::MAX as u32 {
             continue;
         }
-        // Re-verify starttime for each process right before signaling.
-        if let Err(reason) = verify_pid_starttime(ident.pid, ident.start_time_ticks) {
-            // Skip already-exited descendants silently; record reuse mismatches.
-            if reason.contains("reused") {
-                errors.push(reason);
-            }
-            continue;
-        }
-
-        match send_signal(ident.pid, sig) {
+        match send_signal_verified(ident.pid, ident.start_time_ticks, sig) {
             Ok(()) => affected.push(ident.pid),
-            Err(err) if err.raw_os_error() == Some(libc::ESRCH) => {
+            Err(SignalError::NotFound(_)) => {
+                // Child already exited or disappeared before signaling.
+            }
+            Err(SignalError::Reused(reason)) => errors.push(reason),
+            Err(SignalError::Io(err)) if err.raw_os_error() == Some(libc::ESRCH) => {
                 // Child already exited as a consequence of an earlier signal.
             }
-            Err(err) => errors.push(format!("PID {}: {err}", ident.pid)),
+            Err(SignalError::Io(err)) => errors.push(format!("PID {}: {err}", ident.pid)),
         }
     }
 
@@ -115,6 +130,12 @@ pub fn kill_process(
                 "Failed to terminate process tree for PID {pid}: {}",
                 errors.join("; ")
             ),
+            affected_pids: Vec::new(),
+        }
+    } else if affected.is_empty() {
+        KillOutcome {
+            ok: false,
+            message: format!("PID {pid} already exited before {sig_name} could be delivered"),
             affected_pids: Vec::new(),
         }
     } else if errors.is_empty() {
@@ -168,26 +189,101 @@ fn verify_pid_starttime(pid: u32, expected_ticks: u64) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn send_signal(pid: u32, sig: libc::c_int) -> std::io::Result<()> {
+enum SignalError {
+    NotFound(String),
+    Reused(String),
+    Io(std::io::Error),
+}
+
+#[cfg(target_os = "linux")]
+struct PidFdGuard(libc::c_int);
+
+#[cfg(target_os = "linux")]
+impl Drop for PidFdGuard {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn send_signal_verified(
+    pid: u32,
+    expected_ticks: u64,
+    sig: libc::c_int,
+) -> Result<(), SignalError> {
     let Ok(pid_t) = libc::pid_t::try_from(pid) else {
-        return Err(std::io::Error::new(
+        return Err(SignalError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("PID {pid} overflows signed pid_t"),
-        ));
+        )));
     };
     if pid_t <= 1 {
-        return Err(std::io::Error::new(
+        return Err(SignalError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("refused to signal protected PID {pid_t}"),
-        ));
+        )));
     }
-    // SAFETY: `pid_t` is verified to be strictly > 1 (never 0, -1, or negative process group)
-    // and `sig` is a standard POSIX signal constant.
+
+    // Prefer `pidfd_open` + `verify_pid_starttime` + `pidfd_send_signal` so the file descriptor
+    // pins the exact process instance and cannot target a newly recycled PID.
+    let pidfd_raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid_t, 0 as libc::c_uint) };
+    if pidfd_raw >= 0 {
+        let fd_guard = PidFdGuard(pidfd_raw as libc::c_int);
+        verify_pid_starttime(pid, expected_ticks).map_err(|reason| {
+            if reason.contains("reused") {
+                SignalError::Reused(reason)
+            } else {
+                SignalError::NotFound(reason)
+            }
+        })?;
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                fd_guard.0,
+                sig,
+                std::ptr::null::<libc::c_void>(),
+                0 as libc::c_uint,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Err(SignalError::NotFound(format!("PID {pid} no longer exists")));
+        }
+        return Err(SignalError::Io(err));
+    }
+
+    let open_err = std::io::Error::last_os_error();
+    match open_err.raw_os_error() {
+        Some(libc::ESRCH) => return Err(SignalError::NotFound(format!("PID {pid} no longer exists"))),
+        Some(libc::ENOSYS | libc::EPERM) => {}
+        _ => return Err(SignalError::Io(open_err)),
+    }
+
+    // Fallback when `pidfd_open` is unavailable/blocked by seccomp: verify immediately before kill.
+    verify_pid_starttime(pid, expected_ticks).map_err(|reason| {
+        if reason.contains("reused") {
+            SignalError::Reused(reason)
+        } else {
+            SignalError::NotFound(reason)
+        }
+    })?;
     let rc = unsafe { libc::kill(pid_t, sig) };
     if rc == 0 {
         Ok(())
     } else {
-        Err(std::io::Error::last_os_error())
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            Err(SignalError::NotFound(format!("PID {pid} no longer exists")))
+        } else {
+            Err(SignalError::Io(err))
+        }
     }
 }
 
@@ -275,5 +371,29 @@ mod tests {
             res.affected_pids
         );
         let _ = parent.wait();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn tree_kill_rejects_reused_root_and_reports_exited_pid_as_failure() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        let stat = read_proc_stat(pid).expect("read stat");
+
+        let reused = kill_process("Ubuntu", pid, stat.starttime.wrapping_add(7), true, true);
+        assert!(!reused.ok);
+        assert!(reused.message.contains("reused"));
+        assert!(reused.affected_pids.is_empty());
+        assert!(child.try_wait().unwrap().is_none());
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let gone = kill_process("Ubuntu", pid, stat.starttime, true, true);
+        assert!(!gone.ok, "exited PID tree kill must report failure");
+        assert!(gone.affected_pids.is_empty());
     }
 }

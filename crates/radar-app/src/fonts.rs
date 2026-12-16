@@ -1,18 +1,25 @@
 //! Zero-dependency OS system font discovery and installation for **Dev Process Radar**.
 //!
-//! Dynamically loads crisp native desktop fonts at startup (Windows: `Segoe UI Variable` /
-//! `Segoe UI` + `Cascadia Mono` / `Consolas` + `Microsoft YaHei UI`; Linux: `Inter` /
-//! `Noto Sans` / `Ubuntu Sans` / `Liberation Sans` / `DejaVu Sans` + `JetBrains Mono` /
-//! `Fira Code` / `Noto Sans Mono` / `DejaVu Sans Mono` + `Noto Sans CJK` fallback) while
-//! preserving `egui`'s built-in fonts as guaranteed zero-panic fallbacks.
+//! Dynamically loads crisp native desktop fonts at startup (Windows: `Segoe UI` /
+//! `Segoe UI Variable` + `Consolas` / `Cascadia Mono` + `Microsoft YaHei UI` / CJK fallback;
+//! Linux: `Inter` / `Noto Sans` / `Ubuntu Sans` / `Liberation Sans` / `DejaVu Sans` +
+//! `JetBrains Mono` / `Fira Code` / `Noto Sans Mono` / `DejaVu Sans Mono` + `Noto Sans CJK`)
+//! while preserving `egui`'s built-in fonts as guaranteed zero-panic fallbacks.
+//!
+//! On Windows, system fonts are mapped read-only into memory (`CreateFileMappingW` /
+//! `MapViewOfFile`) and exposed as `&'static [u8]` (`Cow::Borrowed`), avoiding private-heap
+//! copies of multi-megabyte CJK font packs while always rendering CJK text on the first frame.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use egui::{FontData, FontDefinitions, FontFamily, FontTweak};
 
-/// Hard upper bound on a single font file read (48 MiB) to guard against malformed inputs.
+/// Hard upper bound on a single font file read/mapping (48 MiB) to guard against malformed inputs.
 const MAX_FONT_FILE_BYTES: usize = 48 * 1024 * 1024;
+
+/// Process-wide cached font definitions so reopening the window never re-reads or re-maps fonts.
+static CACHED_FONT_DEFS: OnceLock<(FontDefinitions, LoadedFonts)> = OnceLock::new();
 
 /// Diagnostic summary of which OS fonts were loaded and registered into `egui`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -52,53 +59,62 @@ impl FontCandidate {
 }
 
 /// Discover installed OS proportional, monospace, symbol, and CJK fallback fonts and install
-/// them into `ctx`. Never panics; seamlessly falls back to `egui` built-in fonts when absent.
+/// them into `ctx`. Results are cached process-wide across window open/close cycles.
 pub fn install_system_fonts(ctx: &egui::Context) -> LoadedFonts {
     let (defs, loaded) = build_font_definitions();
     ctx.set_fonts(defs);
     loaded
 }
 
-/// Build an [`egui::FontDefinitions`] table augmented with the best available OS fonts.
+/// Return the cached [`egui::FontDefinitions`] table augmented with native OS proportional,
+/// symbol, monospace, and CJK fallback fonts.
 pub fn build_font_definitions() -> (FontDefinitions, LoadedFonts) {
+    CACHED_FONT_DEFS
+        .get_or_init(build_font_definitions_impl)
+        .clone()
+}
+
+fn build_font_definitions_impl() -> (FontDefinitions, LoadedFonts) {
     let mut defs = FontDefinitions::default();
     let mut loaded = LoadedFonts::default();
 
     // 1. Primary proportional UI font
-    let primary_prop_id = load_first_available(&proportional_candidates(), &mut defs);
+    let primary_prop_id = load_first_static(&proportional_candidates(), &mut defs);
     if let Some(ref id) = primary_prop_id {
-        if let Some(fam) = defs.families.get_mut(&FontFamily::Proportional) {
-            fam.insert(0, id.clone());
-        }
+        insert_at_priority(&mut defs, FontFamily::Proportional, 0, id);
         loaded.proportional = Some(id.clone());
     }
 
     // 2. Symbol-complete proportional fallback (ensures monochrome arrows `→↑↓` never fall back
     //    to oversized emoji glyphs when a primary UI font such as Ubuntu Sans omits arrow blocks).
     if primary_prop_id.as_deref().is_some_and(needs_symbol_fallback) {
-        if let Some(sym_id) = load_first_available(&symbol_fallback_candidates(), &mut defs) {
+        if let Some(sym_id) = load_first_static(&symbol_fallback_candidates(), &mut defs) {
             if Some(sym_id.as_str()) != primary_prop_id.as_deref() {
-                if let Some(fam) = defs.families.get_mut(&FontFamily::Proportional) {
-                    let insert_at = usize::from(primary_prop_id.is_some()).min(fam.len());
-                    fam.insert(insert_at, sym_id.clone());
-                }
+                insert_at_priority(
+                    &mut defs,
+                    FontFamily::Proportional,
+                    usize::from(primary_prop_id.is_some()),
+                    &sym_id,
+                );
                 loaded.proportional_symbols = Some(sym_id);
             }
         }
     }
 
     // 3. Primary monospace font for tabular PIDs, ports, memory, CPU, and command lines
-    if let Some(mono_id) = load_first_available(&monospace_candidates(), &mut defs) {
-        if let Some(fam) = defs.families.get_mut(&FontFamily::Monospace) {
-            fam.insert(0, mono_id.clone());
-        }
+    if let Some(mono_id) = load_first_static(&monospace_candidates(), &mut defs) {
+        insert_at_priority(&mut defs, FontFamily::Monospace, 0, &mono_id);
         loaded.monospace = Some(mono_id);
     }
 
-    // 4. CJK fallback (handles Chinese/Japanese/Korean project directories and process names)
-    if let Some(cjk_id) = load_first_available(&cjk_fallback_candidates(), &mut defs) {
-        insert_before_emoji(&mut defs, FontFamily::Proportional, &cjk_id);
-        insert_before_emoji(&mut defs, FontFamily::Monospace, &cjk_id);
+    // 4. Native CJK fallback inserted right after primary OS fonts (before egui's built-in
+    //    Ubuntu-Light / Hack / emoji packs) so Chinese/Japanese/Korean text always renders crisply.
+    if let Some(cjk_id) = load_first_static(&cjk_fallback_candidates(), &mut defs) {
+        let prop_idx =
+            usize::from(loaded.proportional.is_some()) + usize::from(loaded.proportional_symbols.is_some());
+        let mono_idx = usize::from(loaded.monospace.is_some());
+        insert_at_priority(&mut defs, FontFamily::Proportional, prop_idx, &cjk_id);
+        insert_at_priority(&mut defs, FontFamily::Monospace, mono_idx, &cjk_id);
         loaded.cjk_fallback = Some(cjk_id);
     }
 
@@ -106,36 +122,32 @@ pub fn build_font_definitions() -> (FontDefinitions, LoadedFonts) {
 }
 
 fn needs_symbol_fallback(font_id: &str) -> bool {
-    matches!(
-        font_id,
-        "sys_ubuntu_sans" | "sys_ubuntu" | "sys_inter"
-    )
+    matches!(font_id, "sys_ubuntu_sans" | "sys_ubuntu" | "sys_inter")
 }
 
-/// Insert `font_id` into `family` right before `egui`'s emoji fallback fonts so text/CJK glyphs
-/// resolve to crisp outline fonts while emoji icons remain intact at the end.
-fn insert_before_emoji(defs: &mut FontDefinitions, family: FontFamily, font_id: &str) {
+/// Insert `font_id` into `family` at `insert_at` (clamped to list bounds) if not already present.
+fn insert_at_priority(
+    defs: &mut FontDefinitions,
+    family: FontFamily,
+    insert_at: usize,
+    font_id: &str,
+) {
     let Some(list) = defs.families.get_mut(&family) else {
         return;
     };
     if list.iter().any(|existing| existing == font_id) {
         return;
     }
-    let emoji_idx = list
-        .iter()
-        .position(|name| name.to_ascii_lowercase().contains("emoji"));
-    match emoji_idx {
-        Some(idx) => list.insert(idx, font_id.to_string()),
-        None => list.push(font_id.to_string()),
-    }
+    let idx = insert_at.min(list.len());
+    list.insert(idx, font_id.to_string());
 }
 
-fn load_first_available(
+fn load_first_static(
     candidates: &[FontCandidate],
     defs: &mut FontDefinitions,
 ) -> Option<String> {
     for cand in candidates {
-        if let Some(font_data) = read_validated_font(&cand.path, cand.ttc_index, cand.tweak) {
+        if let Some(font_data) = load_static_font(&cand.path, cand.ttc_index, cand.tweak) {
             defs.font_data
                 .insert(cand.id.to_string(), Arc::new(font_data));
             return Some(cand.id.to_string());
@@ -144,47 +156,175 @@ fn load_first_available(
     None
 }
 
-/// Read a TrueType/OpenType/TTC font file from disk and validate its sfnt/TTC header before
-/// handing it to `egui` so corrupt or incompatible files are silently skipped.
-fn read_validated_font(path: &Path, ttc_index: u32, tweak: FontTweak) -> Option<FontData> {
+/// Load a system font as zero-copy `'static` borrowed bytes (`Cow::Borrowed`) so `epaint` uses
+/// `ab_glyph::FontRef` directly without cloning multi-megabyte font buffers on the heap.
+fn load_static_font(path: &Path, ttc_index: u32, tweak: FontTweak) -> Option<FontData> {
+    #[cfg(target_os = "windows")]
+    match map_font_file_readonly(path, ttc_index, tweak) {
+        MapAttempt::Mapped(data) => return Some(data),
+        MapAttempt::Invalid => return None,
+        MapAttempt::MappingUnsupported => {}
+    }
+    read_leaked_font(path, ttc_index, tweak)
+}
+
+#[cfg(target_os = "windows")]
+enum MapAttempt {
+    Mapped(FontData),
+    Invalid,
+    MappingUnsupported,
+}
+
+#[cfg(target_os = "windows")]
+fn map_font_file_readonly(path: &Path, ttc_index: u32, tweak: FontTweak) -> MapAttempt {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::Mutex;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, PAGE_READONLY,
+    };
+
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+
+    static MAPPED_FONT_FILES: OnceLock<Mutex<Vec<std::fs::File>>> = OnceLock::new();
+
+    // Open read-only without FILE_SHARE_WRITE so external processes cannot overwrite mapped pages.
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+        .open(path)
+    else {
+        return MapAttempt::Invalid;
+    };
+    let Ok(meta) = file.metadata() else {
+        return MapAttempt::Invalid;
+    };
+    let Ok(len) = usize::try_from(meta.len()) else {
+        return MapAttempt::Invalid;
+    };
+    if !meta.is_file() || !(12..=MAX_FONT_FILE_BYTES).contains(&len) {
+        return MapAttempt::Invalid;
+    }
+
+    // SAFETY: `file` is an open readable file handle of verified length `len` (`12..=48 MiB`).
+    // `mapping` is closed immediately after `MapViewOfFile`, and on failure we abort cleanly.
+    let (view, slice) = unsafe {
+        let mapping = CreateFileMappingW(
+            file.as_raw_handle() as _,
+            std::ptr::null(),
+            PAGE_READONLY,
+            0,
+            0,
+            std::ptr::null(),
+        );
+        if mapping.is_null() {
+            return MapAttempt::MappingUnsupported;
+        }
+        let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len);
+        let _ = CloseHandle(mapping);
+        if view.Value.is_null() {
+            return MapAttempt::MappingUnsupported;
+        }
+        let slice = std::slice::from_raw_parts(view.Value as *const u8, len);
+        (view, slice)
+    };
+
+    let Some(resolved_index) = validate_sfnt_header(slice, ttc_index) else {
+        // SAFETY: `view` was mapped above and no reference outlives this block.
+        unsafe {
+            let _ = UnmapViewOfFile(view);
+        }
+        return MapAttempt::Invalid;
+    };
+
+    // Keep the underlying file handle open for the process lifetime to retain share-mode protection
+    // while `slice` remains mapped read-only as `'static`.
+    let files = MAPPED_FONT_FILES.get_or_init(|| Mutex::new(Vec::new()));
+    files
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(file);
+
+    let mut data = FontData::from_static(slice);
+    data.index = resolved_index;
+    data.tweak = tweak;
+    MapAttempt::Mapped(data)
+}
+
+fn read_and_validate_bytes(path: &Path, ttc_index: u32) -> Option<(Vec<u8>, u32)> {
     let meta = std::fs::metadata(path).ok()?;
-    let len = meta.len() as usize;
+    let len = usize::try_from(meta.len()).ok()?;
     if !meta.is_file() || !(12..=MAX_FONT_FILE_BYTES).contains(&len) {
         return None;
     }
 
     let bytes = std::fs::read(path).ok()?;
     let resolved_index = validate_sfnt_header(&bytes, ttc_index)?;
+    Some((bytes, resolved_index))
+}
 
+fn read_leaked_font(path: &Path, ttc_index: u32, tweak: FontTweak) -> Option<FontData> {
+    let (bytes, resolved_index) = read_and_validate_bytes(path, ttc_index)?;
+    let static_bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+    let mut data = FontData::from_static(static_bytes);
+    data.index = resolved_index;
+    data.tweak = tweak;
+    Some(data)
+}
+
+#[cfg(test)]
+fn load_font_data_from_path(path: &Path, ttc_index: u32, tweak: FontTweak) -> Option<FontData> {
+    let (bytes, resolved_index) = read_and_validate_bytes(path, ttc_index)?;
     let mut data = FontData::from_owned(bytes);
     data.index = resolved_index;
     data.tweak = tweak;
     Some(data)
 }
 
-/// Validate sfnt / TrueType Collection magic bytes and clamp/validate `ttc_index`.
+#[inline]
+fn is_single_sfnt_tag(tag: &[u8]) -> bool {
+    // Standard TrueType (`\0\x01\0\0`), OpenType CFF (`OTTO`), Apple TrueType (`true`)
+    matches!(tag, [0x00, 0x01, 0x00, 0x00] | b"OTTO" | b"true")
+}
+
+/// Validate sfnt / TrueType Collection magic bytes, face offset table, and clamp `ttc_index`.
 fn validate_sfnt_header(bytes: &[u8], requested_index: u32) -> Option<u32> {
     if bytes.len() < 12 {
         return None;
     }
     let tag: [u8; 4] = bytes[0..4].try_into().ok()?;
-    match &tag {
-        // Standard TrueType (`\0\x01\0\0`), OpenType CFF (`OTTO`), Apple TrueType (`true`)
-        [0x00, 0x01, 0x00, 0x00] | b"OTTO" | b"true" => Some(0),
-        // TrueType / OpenType Font Collection (`ttcf`)
-        b"ttcf" => {
-            let num_fonts = u32::from_be_bytes(bytes[8..12].try_into().ok()?);
-            if num_fonts == 0 {
-                return None;
-            }
-            if requested_index < num_fonts {
-                Some(requested_index)
-            } else {
-                Some(0)
-            }
-        }
-        _ => None,
+    if is_single_sfnt_tag(&tag) {
+        return Some(0);
     }
+    if &tag == b"ttcf" {
+        let num_fonts = u32::from_be_bytes(bytes[8..12].try_into().ok()?);
+        if num_fonts == 0 {
+            return None;
+        }
+        let resolved = if requested_index < num_fonts {
+            requested_index
+        } else {
+            0
+        };
+        let table_bytes = (num_fonts as usize).checked_mul(4)?;
+        let table_end = 12usize.checked_add(table_bytes)?;
+        if table_end > bytes.len() {
+            return None;
+        }
+        let off_pos = 12usize + (resolved as usize) * 4;
+        let face_off = u32::from_be_bytes(bytes[off_pos..off_pos + 4].try_into().ok()?) as usize;
+        let face_end = face_off.checked_add(12)?;
+        if face_end > bytes.len() {
+            return None;
+        }
+        if !is_single_sfnt_tag(&bytes[face_off..face_off + 4]) {
+            return None;
+        }
+        return Some(resolved);
+    }
+    None
 }
 
 #[cfg(target_os = "windows")]
@@ -208,8 +348,8 @@ fn windows_font_dirs() -> Vec<PathBuf> {
 fn proportional_candidates() -> Vec<FontCandidate> {
     let dirs = windows_font_dirs();
     let specs: &[(&'static str, &[&str])] = &[
-        ("sys_segoe_ui_var", &["SegUIVar.ttf", "SegoeUIVariable.ttf"]),
         ("sys_segoe_ui", &["segoeui.ttf"]),
+        ("sys_segoe_ui_var", &["SegUIVar.ttf", "SegoeUIVariable.ttf"]),
         ("sys_inter", &["Inter-Regular.ttf", "InterVariable.ttf"]),
         ("sys_arial", &["arial.ttf"]),
     ];
@@ -231,9 +371,9 @@ fn symbol_fallback_candidates() -> Vec<FontCandidate> {
 fn monospace_candidates() -> Vec<FontCandidate> {
     let dirs = windows_font_dirs();
     let specs: &[(&'static str, &[&str])] = &[
+        ("sys_consolas", &["consola.ttf"]),
         ("sys_cascadia_mono", &["CascadiaMono.ttf", "CascadiaCode.ttf"]),
         ("sys_jetbrains_mono", &["JetBrainsMono-Regular.ttf"]),
-        ("sys_consolas", &["consola.ttf"]),
         ("sys_lucida_console", &["lucon.ttf"]),
     ];
     expand_windows_candidates(&dirs, specs, 0, FontTweak::default())
@@ -243,16 +383,22 @@ fn monospace_candidates() -> Vec<FontCandidate> {
 fn cjk_fallback_candidates() -> Vec<FontCandidate> {
     let dirs = windows_font_dirs();
     let mut out = Vec::new();
-    // Microsoft YaHei UI is face index 1 inside `msyh.ttc` (automatically falls back to 0 if single-face)
+    // Microsoft YaHei UI / JhengHei UI are face index 1 in `msyh.ttc` / `msjh.ttc`.
     out.extend(expand_windows_candidates(
         &dirs,
-        &[("sys_msyh_ui", &["msyh.ttc", "msyh.ttf"])],
+        &[
+            ("sys_msyh_ui", &["msyh.ttc", "msyh.ttf"]),
+            ("sys_msjh_ui", &["msjh.ttc", "msjh.ttf"]),
+        ],
         1,
         FontTweak::default(),
     ));
     out.extend(expand_windows_candidates(
         &dirs,
         &[
+            ("sys_dengxian", &["Deng.ttf", "deng.ttf"]),
+            ("sys_simhei", &["simhei.ttf"]),
+            ("sys_simsun", &["simsun.ttc", "simsun.ttf"]),
             ("sys_yu_gothic", &["YuGothR.ttc", "yugothr.ttc"]),
             ("sys_malgun", &["malgun.ttf"]),
         ],
@@ -405,13 +551,34 @@ mod tests {
         otf[0..4].copy_from_slice(b"OTTO");
         assert_eq!(validate_sfnt_header(&otf, 3), Some(0));
 
-        // TTC collection with 4 faces
-        let mut ttc = vec![0u8; 16];
+        // Valid TTC collection with 2 faces (`\0\x01\0\0` and `OTTO`)
+        let face0_off = 20u32;
+        let face1_off = 32u32;
+        let mut ttc = vec![0u8; 44];
         ttc[0..4].copy_from_slice(b"ttcf");
-        ttc[8..12].copy_from_slice(&4u32.to_be_bytes());
-        assert_eq!(validate_sfnt_header(&ttc, 2), Some(2));
-        // Out-of-range face index safely clamps to 0
+        ttc[8..12].copy_from_slice(&2u32.to_be_bytes());
+        ttc[12..16].copy_from_slice(&face0_off.to_be_bytes());
+        ttc[16..20].copy_from_slice(&face1_off.to_be_bytes());
+        ttc[face0_off as usize..face0_off as usize + 4].copy_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+        ttc[face1_off as usize..face1_off as usize + 4].copy_from_slice(b"OTTO");
+        assert_eq!(validate_sfnt_header(&ttc, 0), Some(0));
+        assert_eq!(validate_sfnt_header(&ttc, 1), Some(1));
+        // Out-of-range face index safely clamps to face 0
         assert_eq!(validate_sfnt_header(&ttc, 9), Some(0));
+
+        // Truncated offset table or bogus face offset must be rejected
+        let mut bad_ttc_table = vec![0u8; 16];
+        bad_ttc_table[0..4].copy_from_slice(b"ttcf");
+        bad_ttc_table[8..12].copy_from_slice(&4u32.to_be_bytes());
+        assert_eq!(validate_sfnt_header(&bad_ttc_table, 0), None);
+
+        let mut bad_ttc_face_off = ttc.clone();
+        bad_ttc_face_off[16..20].copy_from_slice(&1024u32.to_be_bytes());
+        assert_eq!(validate_sfnt_header(&bad_ttc_face_off, 1), None);
+
+        let mut bad_ttc_face_magic = ttc.clone();
+        bad_ttc_face_magic[face1_off as usize..face1_off as usize + 4].copy_from_slice(b"NOPE");
+        assert_eq!(validate_sfnt_header(&bad_ttc_face_magic, 1), None);
 
         // Corrupt / truncated inputs rejected
         assert_eq!(validate_sfnt_header(b"NOTAFONT1234", 0), None);
@@ -435,6 +602,7 @@ mod tests {
                 "expected a system monospace font on Linux, got {loaded:?}"
             );
         }
+        let _ = loaded;
 
         // Verify egui font atlas parses all registered faces and measures Latin, arrows, and CJK cleanly.
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -456,5 +624,138 @@ mod tests {
                 assert!(m_galley.size().y >= 11.0);
             });
         });
+    }
+
+    #[test]
+    fn windows_msyh_renders_distinct_chinese_glyphs_not_tofu() {
+        let segoe = Path::new("/mnt/c/Windows/Fonts/segoeui.ttf");
+        let consola = Path::new("/mnt/c/Windows/Fonts/consola.ttf");
+        let msyh = Path::new("/mnt/c/Windows/Fonts/msyh.ttc");
+        if !(segoe.is_file() && consola.is_file() && msyh.is_file()) {
+            return;
+        }
+
+        let mut defs = FontDefinitions::default();
+        let segoe_data = load_font_data_from_path(segoe, 0, FontTweak::default())
+            .expect("segoeui.ttf should load");
+        let consola_data = load_font_data_from_path(consola, 0, FontTweak::default())
+            .expect("consola.ttf should load");
+        let msyh_data =
+            load_font_data_from_path(msyh, 1, FontTweak::default()).expect("msyh.ttc face 1 should load");
+
+        defs.font_data
+            .insert("sys_segoe_ui".to_string(), Arc::new(segoe_data));
+        defs.font_data
+            .insert("sys_consolas".to_string(), Arc::new(consola_data));
+        defs.font_data
+            .insert("sys_msyh_ui".to_string(), Arc::new(msyh_data));
+
+        insert_at_priority(&mut defs, FontFamily::Proportional, 0, "sys_segoe_ui");
+        insert_at_priority(&mut defs, FontFamily::Monospace, 0, "sys_consolas");
+        insert_at_priority(&mut defs, FontFamily::Proportional, 1, "sys_msyh_ui");
+        insert_at_priority(&mut defs, FontFamily::Monospace, 1, "sys_msyh_ui");
+
+        struct SampleRender {
+            rgba: Vec<u8>,
+            text_w: f32,
+            glyph_metrics: Option<(egui::Vec2, [u16; 2], [u16; 2])>,
+        }
+
+        let render_sample = |prop_text: &str, mono_text: &str| -> SampleRender {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(defs.clone());
+            ctx.set_pixels_per_point(1.0);
+            let mut renderer = crate::sw_renderer::SoftwareRenderer::new();
+            let mut rgba = vec![0u8; 460 * 96 * 4];
+            let mut glyph_metrics: Option<(egui::Vec2, [u16; 2], [u16; 2])> = None;
+            let mut text_w = 0.0f32;
+            for _ in 0..2 {
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(460.0, 96.0),
+                    )),
+                    ..Default::default()
+                };
+                let full_output = ctx.run(raw_input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let p_galley = ui.painter().layout_no_wrap(
+                            prop_text.to_string(),
+                            FontId::new(15.0, FontFamily::Proportional),
+                            Color32::WHITE,
+                        );
+                        text_w = p_galley.size().x;
+                        if let Some(row) = p_galley.rows.first() {
+                            if let Some(g) = row.glyphs.first() {
+                                if !g.uv_rect.is_nothing() {
+                                    glyph_metrics =
+                                        Some((g.uv_rect.size, g.uv_rect.min, g.uv_rect.max));
+                                }
+                            }
+                        }
+                        ui.painter().galley(egui::Pos2::new(14.0, 18.0), p_galley, Color32::WHITE);
+
+                        let m_galley = ui.painter().layout_no_wrap(
+                            mono_text.to_string(),
+                            FontId::new(13.5, FontFamily::Monospace),
+                            Color32::from_rgb(148, 163, 184),
+                        );
+                        ui.painter().galley(egui::Pos2::new(14.0, 48.0), m_galley, Color32::WHITE);
+                    });
+                });
+                renderer.update_textures(&full_output.textures_delta);
+                let primitives = ctx.tessellate(full_output.shapes, 1.0);
+                renderer.render(
+                    &mut rgba,
+                    460,
+                    96,
+                    1.0,
+                    [15, 23, 42, 255],
+                    &primitives,
+                    crate::sw_renderer::PixelFormat::Rgba,
+                );
+            }
+            SampleRender {
+                rgba,
+                text_w,
+                glyph_metrics,
+            }
+        };
+
+        let cn = render_sample(
+            "微信 · 剪映专业版 · 项目路径 → :3000",
+            "C:\\Users\\开发者\\项目\\main.rs  409.5 MB  12.4%",
+        );
+        if let Some(out_path) = std::env::var_os("RADAR_TEST_CJK_PNG") {
+            let png = crate::png_writer::encode_rgba_png(460, 96, &cn.rgba)
+                .expect("PNG encode should succeed");
+            std::fs::write(out_path, png).expect("verification PNG should write");
+        }
+        let tofu = render_sample(
+            "◻◻ · ◻◻◻◻◻ · ◻◻◻◻ → :3000",
+            "C:\\Users\\◻◻◻\\◻◻\\main.rs  409.5 MB  12.4%",
+        );
+        assert!(
+            cn.text_w > 120.0,
+            "expected positive Chinese galley width, got {}",
+            cn.text_w
+        );
+        let (uv_size, uv_min, uv_max) = cn.glyph_metrics.expect("expected first glyph UV rect");
+        assert!(
+            uv_min != uv_max && uv_size.x > 0.0 && uv_size.y > 0.0,
+            "expected valid rasterized UV rect for '微', got size={uv_size:?} min={uv_min:?} max={uv_max:?}"
+        );
+        let diff_pixels = cn
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(tofu.rgba.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            diff_pixels > 200,
+            "expected real Chinese glyphs to differ from tofu boxes (diff_pixels={diff_pixels})"
+        );
     }
 }

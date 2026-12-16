@@ -1,23 +1,36 @@
-//! Visual design system for **Dev Process Radar**: Obsidian Dark & Daylight Studio Light palettes,
-//! `egui 0.33` visuals configuration, semantic category/status colors, calm-until-hover controls,
-//! and precision vector micro-visualizations (selection rails, micro-bars, sparklines, emblems).
+//! Visual design system for **Dev Process Radar** — inspired by **Linear** & **OrbStack**.
+//!
+//! Pure neutral Carbon Dark & Studio Paper Light palettes (zero muddy blue cast),
+//! restrained semantic accents, borderless soft-tinted tags, hover-revealed ghost actions,
+//! minimalist 14px vector navigation icons, and precision telemetry sparklines.
 
 use egui::{
     epaint::{Mesh, PathShape, Vertex, WHITE_UV},
     Align2, Color32, CornerRadius, FontFamily, FontId, Margin, Pos2, Rect, Response, RichText,
     Sense, Shadow, Shape, Stroke, StrokeKind, TextStyle, Ui, Vec2, Visuals,
 };
-use radar_core::{ContainerRuntime, ContainerState, DevCategory, Protocol, TrustStatus};
+use radar_core::{
+    ContainerRuntime, ContainerState, DevCategory, ProcessInfo, Protocol, TrustStatus,
+};
 
 /// Convenient alias for [`RadarPalette`] used across UI components.
 pub type Palette = RadarPalette;
 
-/// Complete semantic color palette for a theme mode (Obsidian Dark or Daylight Studio Light).
+/// Minimalist vector icon identifiers for sidebar navigation and chrome controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavIcon {
+    Processes,
+    Ports,
+    Wsl,
+}
+
+/// Complete semantic color palette for a theme mode (Carbon Dark or Studio Paper Light).
 #[derive(Debug, Clone, Copy)]
 pub struct RadarPalette {
     pub dark_mode: bool,
 
-    // Layered surfaces
+    // Layered neutral surfaces (pure graphite/paper — no saturated blue cast)
+    pub bg_sidebar: Color32,
     pub bg_canvas: Color32,
     pub bg_elevated: Color32,
     pub bg_header: Color32,
@@ -30,7 +43,7 @@ pub struct RadarPalette {
     pub bg_chip_active: Color32,
     pub track_bg: Color32,
 
-    // Borders & hairlines
+    // Hairlines & borders
     pub border: Color32,
     pub border_strong: Color32,
     pub border_subtle: Color32,
@@ -38,12 +51,12 @@ pub struct RadarPalette {
     pub border_focus: Color32,
     pub selection_rail: Color32,
 
-    // Typography (WCAG AA+ contrast across panel surfaces)
+    // Typography (WCAG AA+ across all surfaces)
     pub text_primary: Color32,
     pub text_secondary: Color32,
     pub text_muted: Color32,
 
-    // Semantic accents
+    // Restrained semantic accents
     pub accent_sky: Color32,
     pub accent_indigo: Color32,
     pub emerald: Color32,
@@ -54,76 +67,78 @@ pub struct RadarPalette {
 }
 
 impl RadarPalette {
-    /// Deep Obsidian Dark developer palette (default) — layered contrast inspired by Linear / Raycast.
+    /// Pure neutral Carbon Dark palette (Linear / Raycast / OrbStack inspired).
     pub const DARK: Self = Self {
         dark_mode: true,
 
-        bg_canvas: Color32::from_rgb(0x0B, 0x0E, 0x14),       // #0B0E14
-        bg_elevated: Color32::from_rgb(0x11, 0x16, 0x21),     // #111621
-        bg_header: Color32::from_rgb(0x11, 0x16, 0x21),       // #111621
-        surface_raised: Color32::from_rgb(0x16, 0x1D, 0x2B),  // #161D2B
-        bg_recessed: Color32::from_rgb(0x0D, 0x11, 0x19),     // #0D1119
-        bg_row_stripe: Color32::from_rgb(0x0E, 0x12, 0x1B),   // #0E121B
-        bg_row_hover: Color32::from_rgb(0x1B, 0x24, 0x36),    // #1B2436
-        bg_row_selected: Color32::from_rgb(0x19, 0x27, 0x3F), // #19273F
-        bg_chip: Color32::from_rgb(0x16, 0x1D, 0x2B),         // #161D2B
-        bg_chip_active: Color32::from_rgb(0x1B, 0x2F, 0x4C),  // #1B2F4C
-        track_bg: Color32::from_rgb(0x1E, 0x29, 0x3B),        // #1E293B
+        bg_sidebar: Color32::from_rgb(0x11, 0x11, 0x14),      // #111114
+        bg_canvas: Color32::from_rgb(0x15, 0x15, 0x18),       // #151518
+        bg_elevated: Color32::from_rgb(0x1B, 0x1B, 0x1F),     // #1B1B1F
+        bg_header: Color32::from_rgb(0x15, 0x15, 0x18),       // #151518
+        surface_raised: Color32::from_rgb(0x21, 0x21, 0x26),  // #212126
+        bg_recessed: Color32::from_rgb(0x10, 0x10, 0x13),     // #101013
+        bg_row_stripe: Color32::from_rgb(0x17, 0x17, 0x1B),   // #17171B
+        bg_row_hover: Color32::from_rgb(0x1E, 0x1E, 0x23),    // #1E1E23
+        bg_row_selected: Color32::from_rgb(0x1C, 0x25, 0x35), // #1C2535
+        bg_chip: Color32::from_rgb(0x1E, 0x1E, 0x23),         // #1E1E23
+        bg_chip_active: Color32::from_rgb(0x22, 0x2D, 0x40),  // #222D40
+        track_bg: Color32::from_rgb(0x29, 0x29, 0x30),        // #292930
 
-        border: Color32::from_rgb(0x2A, 0x37, 0x50),          // #2A3750
-        border_strong: Color32::from_rgb(0x2A, 0x37, 0x50),   // #2A3750
-        border_subtle: Color32::from_rgb(0x1E, 0x28, 0x3B),   // #1E283B
-        row_separator: Color32::from_rgb(0x17, 0x20, 0x32),   // #172032
-        border_focus: Color32::from_rgb(0x38, 0xBD, 0xF8),    // #38BDF8
-        selection_rail: Color32::from_rgb(0x38, 0xBD, 0xF8),  // #38BDF8
+        border: Color32::from_rgb(0x2E, 0x2E, 0x36),          // #2E2E36
+        border_strong: Color32::from_rgb(0x38, 0x38, 0x42),   // #383842
+        border_subtle: Color32::from_rgb(0x23, 0x23, 0x29),   // #232329
+        row_separator: Color32::from_rgb(0x1D, 0x1D, 0x22),   // #1D1D22
+        border_focus: Color32::from_rgb(0x5E, 0x9E, 0xFF),    // #5E9EFF
+        selection_rail: Color32::from_rgb(0x5E, 0x9E, 0xFF),  // #5E9EFF
 
-        text_primary: Color32::from_rgb(0xF1, 0xF5, 0xF9),    // #F1F5F9
-        text_secondary: Color32::from_rgb(0x94, 0xA3, 0xB8),  // #94A3B8
-        text_muted: Color32::from_rgb(0x76, 0x87, 0xA1),      // #7687A1 (WCAG AA on #161D2B)
+        text_primary: Color32::from_rgb(0xF3, 0xF3, 0xF6),    // #F3F3F6
+        text_secondary: Color32::from_rgb(0xA4, 0xA5, 0xB2),  // #A4A5B2
+        text_muted: Color32::from_rgb(0x8C, 0x8E, 0x9C),      // #8C8E9C (>= 4.8:1 on #212126)
 
-        accent_sky: Color32::from_rgb(0x38, 0xBD, 0xF8),      // #38BDF8
-        accent_indigo: Color32::from_rgb(0x81, 0x8C, 0xF8),   // #818CF8
-        emerald: Color32::from_rgb(0x10, 0xB9, 0x81),         // #10B981
-        amber: Color32::from_rgb(0xF5, 0x9E, 0x0B),           // #F59E0B
-        rose: Color32::from_rgb(0xF4, 0x3F, 0x5E),            // #F43F5E
-        teal: Color32::from_rgb(0x2D, 0xD4, 0xBF),            // #2DD4BF
-        violet: Color32::from_rgb(0xA7, 0x8B, 0xFA),          // #A78BFA
+        accent_sky: Color32::from_rgb(0x5E, 0x9E, 0xFF),      // #5E9EFF
+        accent_indigo: Color32::from_rgb(0x88, 0x92, 0xF8),   // #8892F8
+        emerald: Color32::from_rgb(0x34, 0xC7, 0x7B),         // #34C77B
+        amber: Color32::from_rgb(0xE8, 0xA8, 0x38),           // #E8A838
+        rose: Color32::from_rgb(0xE8, 0x56, 0x6A),            // #E8566A
+        teal: Color32::from_rgb(0x3A, 0xC4, 0xAF),            // #3AC4AF
+        violet: Color32::from_rgb(0xA2, 0x8B, 0xFA),          // #A28BFA
     };
 
-    /// Crisp Daylight Studio light palette — crisp white cards on cool slate canvas.
+    /// Clean Studio Paper light palette — pure white canvas with neutral stone sidebar.
     pub const LIGHT: Self = Self {
         dark_mode: false,
 
-        bg_canvas: Color32::from_rgb(0xF8, 0xFA, 0xFC),       // #F8FAFC
-        bg_elevated: Color32::from_rgb(0xFF, 0xFF, 0xFF),     // #FFFFFF
+        bg_sidebar: Color32::from_rgb(0xF4, 0xF4, 0xF6),      // #F4F4F6
+        bg_canvas: Color32::from_rgb(0xFF, 0xFF, 0xFF),       // #FFFFFF
+        bg_elevated: Color32::from_rgb(0xFA, 0xFA, 0xFB),     // #FAFAFB
         bg_header: Color32::from_rgb(0xFF, 0xFF, 0xFF),       // #FFFFFF
-        surface_raised: Color32::from_rgb(0xF1, 0xF5, 0xF9),  // #F1F5F9
-        bg_recessed: Color32::from_rgb(0xF1, 0xF5, 0xF9),     // #F1F5F9
-        bg_row_stripe: Color32::from_rgb(0xF3, 0xF6, 0xFA),   // #F3F6FA
-        bg_row_hover: Color32::from_rgb(0xED, 0xF2, 0xF7),    // #EDF2F7
-        bg_row_selected: Color32::from_rgb(0xE0, 0xF2, 0xFE), // #E0F2FE
-        bg_chip: Color32::from_rgb(0xF1, 0xF5, 0xF9),         // #F1F5F9
-        bg_chip_active: Color32::from_rgb(0xE0, 0xF2, 0xFE),  // #E0F2FE
-        track_bg: Color32::from_rgb(0xE2, 0xE8, 0xF0),        // #E2E8F0
+        surface_raised: Color32::from_rgb(0xF2, 0xF3, 0xF6),  // #F2F3F6
+        bg_recessed: Color32::from_rgb(0xF4, 0xF5, 0xF7),     // #F4F5F7
+        bg_row_stripe: Color32::from_rgb(0xFA, 0xFA, 0xFC),   // #FAFAFC
+        bg_row_hover: Color32::from_rgb(0xF4, 0xF5, 0xF8),    // #F4F5F8
+        bg_row_selected: Color32::from_rgb(0xEB, 0xF3, 0xFF), // #EBF3FF
+        bg_chip: Color32::from_rgb(0xF2, 0xF3, 0xF6),         // #F2F3F6
+        bg_chip_active: Color32::from_rgb(0xE3, 0xEE, 0xFF),  // #E3EEFF
+        track_bg: Color32::from_rgb(0xE4, 0xE6, 0xEC),        // #E4E6EC
 
-        border: Color32::from_rgb(0xCB, 0xD5, 0xE1),          // #CBD5E1
-        border_strong: Color32::from_rgb(0xCB, 0xD5, 0xE1),   // #CBD5E1
-        border_subtle: Color32::from_rgb(0xE2, 0xE8, 0xF0),   // #E2E8F0
-        row_separator: Color32::from_rgb(0xE6, 0xEC, 0xF2),   // #E6ECF2
-        border_focus: Color32::from_rgb(0x02, 0x84, 0xC7),    // #0284C7
-        selection_rail: Color32::from_rgb(0x02, 0x84, 0xC7),  // #0284C7
+        border: Color32::from_rgb(0xD8, 0xDA, 0xE2),          // #D8DAE2
+        border_strong: Color32::from_rgb(0xC8, 0xCB, 0xD6),   // #C8CBD6
+        border_subtle: Color32::from_rgb(0xE9, 0xEA, 0xEF),   // #E9EAEF
+        row_separator: Color32::from_rgb(0xF0, 0xF1, 0xF5),   // #F0F1F5
+        border_focus: Color32::from_rgb(0x25, 0x6F, 0xE8),    // #256FE8
+        selection_rail: Color32::from_rgb(0x25, 0x6F, 0xE8),  // #256FE8
 
-        text_primary: Color32::from_rgb(0x0F, 0x17, 0x2A),    // #0F172A
-        text_secondary: Color32::from_rgb(0x47, 0x55, 0x69),  // #475569
-        text_muted: Color32::from_rgb(0x5B, 0x6B, 0x82),      // #5B6B82 (WCAG AA on #F1F5F9)
+        text_primary: Color32::from_rgb(0x14, 0x15, 0x19),    // #141519
+        text_secondary: Color32::from_rgb(0x4E, 0x51, 0x5D),  // #4E515D
+        text_muted: Color32::from_rgb(0x60, 0x64, 0x72),      // #606472 (>= 5.1:1 on #F2F3F6)
 
-        accent_sky: Color32::from_rgb(0x02, 0x84, 0xC7),      // #0284C7
+        accent_sky: Color32::from_rgb(0x25, 0x6F, 0xE8),      // #256FE8
         accent_indigo: Color32::from_rgb(0x4F, 0x46, 0xE5),   // #4F46E5
-        emerald: Color32::from_rgb(0x05, 0x96, 0x69),         // #059669
-        amber: Color32::from_rgb(0xD9, 0x77, 0x06),           // #D97706
-        rose: Color32::from_rgb(0xE1, 0x1D, 0x48),            // #E11D48
-        teal: Color32::from_rgb(0x0D, 0x94, 0x88),            // #0D9488
-        violet: Color32::from_rgb(0x7C, 0x3A, 0xED),          // #7C3AED
+        emerald: Color32::from_rgb(0x0E, 0x8F, 0x56),         // #0E8F56
+        amber: Color32::from_rgb(0xC4, 0x72, 0x0A),           // #C4720A
+        rose: Color32::from_rgb(0xD4, 0x26, 0x45),            // #D42645
+        teal: Color32::from_rgb(0x0F, 0x8A, 0x7E),            // #0F8A7E
+        violet: Color32::from_rgb(0x73, 0x3C, 0xDF),          // #733CDF
     };
 
     pub const fn for_mode(dark_mode: bool) -> Self {
@@ -134,69 +149,69 @@ impl RadarPalette {
         }
     }
 
-    /// Blend `accent` over `bg_elevated` by `alpha` (`0.0..=1.0`) to produce an opaque tinted fill.
+    /// Blend `accent` over `bg_elevated` by `alpha` (`0.0..=1.0`).
     pub fn tint(&self, accent: Color32, alpha: f32) -> Color32 {
         blend(self.bg_elevated, accent, alpha)
     }
 
-    /// Subtle translucent pill background + crisp border + WCAG-AA foreground color for a semantic accent.
+    /// Refined soft-tinted pill colors `(fill, subtle_border, legible_fg)` for a semantic accent.
     pub fn pill_colors(&self, accent: Color32) -> (Color32, Color32, Color32) {
         if self.dark_mode {
             (
-                blend(self.bg_elevated, accent, 0.14),
-                blend(self.bg_elevated, accent, 0.36),
-                lighten(accent, 0.14),
+                blend(self.bg_canvas, accent, 0.14),
+                blend(self.bg_canvas, accent, 0.26),
+                lighten(accent, 0.16),
             )
         } else {
             (
-                blend(self.bg_elevated, accent, 0.10),
-                blend(self.bg_elevated, accent, 0.30),
-                darken(accent, 0.18),
+                blend(self.bg_canvas, accent, 0.10),
+                blend(self.bg_canvas, accent, 0.22),
+                darken(accent, 0.14),
             )
         }
     }
 
-    /// Semantic accent color for a [`DevCategory`] runtime badge.
+    /// Restrained semantic color for a [`DevCategory`] runtime tag / indicator dot.
     pub fn category_color(&self, category: DevCategory) -> Color32 {
         if self.dark_mode {
             match category {
-                DevCategory::NodeJs => Color32::from_rgb(0x34, 0xD3, 0x99),
-                DevCategory::Python => Color32::from_rgb(0xFB, 0xBF, 0x24),
-                DevCategory::Rust => Color32::from_rgb(0xFB, 0x92, 0x3C),
-                DevCategory::Go => Color32::from_rgb(0x22, 0xD3, 0xEE),
-                DevCategory::Java => Color32::from_rgb(0xF8, 0x71, 0x71),
-                DevCategory::Ruby => Color32::from_rgb(0xFB, 0x71, 0x85),
-                DevCategory::Php => Color32::from_rgb(0xA7, 0x8B, 0xFA),
-                DevCategory::DotNet => Color32::from_rgb(0xC0, 0x84, 0xFC),
-                DevCategory::Database => Color32::from_rgb(0x81, 0x8C, 0xF8),
-                DevCategory::Container => Color32::from_rgb(0x38, 0xBD, 0xF8),
-                DevCategory::Wsl => Color32::from_rgb(0x2D, 0xD4, 0xBF),
-                DevCategory::WebServer => Color32::from_rgb(0x10, 0xB9, 0x81),
-                DevCategory::BuildTool => Color32::from_rgb(0xF5, 0x9E, 0x0B),
-                DevCategory::Editor => Color32::from_rgb(0x60, 0xA5, 0xFA),
-                DevCategory::Terminal => Color32::from_rgb(0x94, 0xA3, 0xB8),
-                DevCategory::System => Color32::from_rgb(0x76, 0x87, 0xA1),
-                DevCategory::Other => Color32::from_rgb(0x94, 0xA3, 0xB8),
+                DevCategory::NodeJs => Color32::from_rgb(0x3D, 0xCC, 0x86),
+                DevCategory::Python => Color32::from_rgb(0xE8, 0xB8, 0x44),
+                DevCategory::Rust => Color32::from_rgb(0xEB, 0x8E, 0x4B),
+                DevCategory::Go => Color32::from_rgb(0x45, 0xC6, 0xDF),
+                DevCategory::Java => Color32::from_rgb(0xE8, 0x71, 0x71),
+                DevCategory::Ruby => Color32::from_rgb(0xE8, 0x6F, 0x85),
+                DevCategory::Php => Color32::from_rgb(0x9E, 0x8C, 0xF5),
+                DevCategory::DotNet => Color32::from_rgb(0xB3, 0x8A, 0xF7),
+                DevCategory::Database => Color32::from_rgb(0x84, 0x90, 0xF5),
+                DevCategory::Container => Color32::from_rgb(0x5E, 0x9E, 0xFF),
+                DevCategory::Wsl => Color32::from_rgb(0x3A, 0xC4, 0xAF),
+                DevCategory::WebServer => Color32::from_rgb(0x34, 0xC7, 0x7B),
+                DevCategory::BuildTool => Color32::from_rgb(0xE8, 0xA8, 0x38),
+                DevCategory::Editor => Color32::from_rgb(0x6D, 0xA4, 0xF8),
+                DevCategory::Terminal => Color32::from_rgb(0x9A, 0x9C, 0xAA),
+                DevCategory::System => Color32::from_rgb(0x84, 0x86, 0x94),
+                DevCategory::Other => Color32::from_rgb(0x9A, 0x9C, 0xAA),
             }
         } else {
             match category {
-                DevCategory::NodeJs => Color32::from_rgb(0x05, 0x96, 0x69),
-                DevCategory::Python => Color32::from_rgb(0xB4, 0x53, 0x09),
-                DevCategory::Rust => Color32::from_rgb(0xC2, 0x41, 0x0C),
-                DevCategory::Go => Color32::from_rgb(0x0E, 0x74, 0x90),
-                DevCategory::Java => Color32::from_rgb(0xB9, 0x1C, 0x1C),
-                DevCategory::Ruby => Color32::from_rgb(0xBE, 0x12, 0x3C),
-                DevCategory::Php => Color32::from_rgb(0x6D, 0x28, 0xD9),
-                DevCategory::DotNet => Color32::from_rgb(0x7E, 0x22, 0xCE),
-                DevCategory::Database => Color32::from_rgb(0x43, 0x38, 0xCA),
-                DevCategory::Container => Color32::from_rgb(0x02, 0x84, 0xC7),
-                DevCategory::Wsl => Color32::from_rgb(0x0F, 0x76, 0x6E),
-                DevCategory::WebServer => Color32::from_rgb(0x04, 0x78, 0x57),
-                DevCategory::BuildTool => Color32::from_rgb(0xA1, 0x62, 0x07),
-                DevCategory::Editor => Color32::from_rgb(0x1D, 0x4E, 0xD8),
-                DevCategory::Terminal => Color32::from_rgb(0x47, 0x55, 0x69),
-                DevCategory::System => Color32::from_rgb(0x5B, 0x6B, 0x82),
-                DevCategory::Other => Color32::from_rgb(0x47, 0x55, 0x69),
+                DevCategory::NodeJs => Color32::from_rgb(0x0E, 0x8F, 0x56),
+                DevCategory::Python => Color32::from_rgb(0xB0, 0x64, 0x0A),
+                DevCategory::Rust => Color32::from_rgb(0xBF, 0x49, 0x15),
+                DevCategory::Go => Color32::from_rgb(0x0D, 0x78, 0x94),
+                DevCategory::Java => Color32::from_rgb(0xB8, 0x25, 0x25),
+                DevCategory::Ruby => Color32::from_rgb(0xB8, 0x1D, 0x42),
+                DevCategory::Php => Color32::from_rgb(0x69, 0x33, 0xCC),
+                DevCategory::DotNet => Color32::from_rgb(0x79, 0x2B, 0xC9),
+                DevCategory::Database => Color32::from_rgb(0x43, 0x3C, 0xC7),
+                DevCategory::Container => Color32::from_rgb(0x25, 0x6F, 0xE8),
+                DevCategory::Wsl => Color32::from_rgb(0x0F, 0x8A, 0x7E),
+                DevCategory::WebServer => Color32::from_rgb(0x0C, 0x7D, 0x4E),
+                DevCategory::BuildTool => Color32::from_rgb(0xA6, 0x63, 0x09),
+                DevCategory::Editor => Color32::from_rgb(0x24, 0x5A, 0xCC),
+                DevCategory::Terminal => Color32::from_rgb(0x4E, 0x51, 0x5D),
+                DevCategory::System => Color32::from_rgb(0x60, 0x64, 0x72),
+                DevCategory::Other => Color32::from_rgb(0x4E, 0x51, 0x5D),
             }
         }
     }
@@ -237,7 +252,7 @@ impl RadarPalette {
         }
     }
 
-    /// Memory telemetry color (escalates to amber >= 512 MB, rose >= 1.5 GB).
+    /// Memory telemetry color (calm neutral below 512 MB, amber >= 512 MB, coral >= 1.5 GB).
     pub fn memory_color(&self, bytes: u64) -> Color32 {
         const MB: u64 = 1024 * 1024;
         if bytes >= 1536 * MB {
@@ -249,7 +264,7 @@ impl RadarPalette {
         }
     }
 
-    /// CPU telemetry color (escalates to amber >= 15%, rose >= 40%).
+    /// CPU telemetry color (calm below 15%, amber >= 15%, coral >= 40%).
     pub fn cpu_color(&self, cpu_percent: f32) -> Color32 {
         if cpu_percent >= 40.0 {
             self.rose
@@ -263,7 +278,7 @@ impl RadarPalette {
     }
 }
 
-/// Semantic tone for calm-until-hover [`ghost_action_button`] controls.
+/// Semantic tone for hover-revealed [`ghost_action_button`] controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionTone {
     Danger,
@@ -274,7 +289,6 @@ pub enum ActionTone {
 }
 
 impl ActionTone {
-    /// Resolve this tone into a concrete semantic accent color from `palette`.
     pub fn accent(self, palette: &RadarPalette) -> Color32 {
         match self {
             ActionTone::Danger => palette.rose,
@@ -286,7 +300,7 @@ impl ActionTone {
     }
 }
 
-/// Apply Dev Process Radar's typography, spacing, and Obsidian Dark / Daylight Studio Light theme.
+/// Apply Dev Process Radar's typography, spacing, and Carbon Dark / Studio Paper Light visuals.
 pub fn apply_theme_mode(ctx: &egui::Context, dark_mode: bool) {
     let p = RadarPalette::for_mode(dark_mode);
     let mut visuals = if dark_mode {
@@ -306,19 +320,19 @@ pub fn apply_theme_mode(ctx: &egui::Context, dark_mode: bool) {
     visuals.warn_fg_color = p.amber;
     visuals.error_fg_color = p.rose;
 
-    visuals.window_stroke = Stroke::new(1.0_f32, p.border_strong);
+    visuals.window_stroke = Stroke::new(1.0_f32, p.border);
     visuals.window_corner_radius = CornerRadius::same(10);
     visuals.window_shadow = Shadow {
-        offset: [0, 10],
-        blur: 28,
+        offset: [0, 12],
+        blur: 32,
         spread: 0,
-        color: Color32::from_black_alpha(if dark_mode { 130 } else { 28 }),
+        color: Color32::from_black_alpha(if dark_mode { 140 } else { 24 }),
     };
     visuals.popup_shadow = Shadow {
         offset: [0, 4],
-        blur: 14,
+        blur: 16,
         spread: 0,
-        color: Color32::from_black_alpha(if dark_mode { 96 } else { 22 }),
+        color: Color32::from_black_alpha(if dark_mode { 100 } else { 18 }),
     };
 
     visuals.selection.bg_fill = p.bg_row_selected;
@@ -332,13 +346,13 @@ pub fn apply_theme_mode(ctx: &egui::Context, dark_mode: bool) {
 
     visuals.widgets.inactive.bg_fill = p.bg_chip;
     visuals.widgets.inactive.weak_bg_fill = p.bg_chip;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border_subtle);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
 
     visuals.widgets.hovered.bg_fill = p.bg_row_hover;
     visuals.widgets.hovered.weak_bg_fill = p.bg_row_hover;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.border_focus);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.border_strong);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
     visuals.widgets.hovered.expansion = 0.0;
@@ -356,40 +370,55 @@ pub fn apply_theme_mode(ctx: &egui::Context, dark_mode: bool) {
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.open.corner_radius = CornerRadius::same(6);
 
-    visuals.striped = true;
+    visuals.striped = false;
     visuals.text_cursor.stroke = Stroke::new(1.5_f32, p.accent_sky);
+    visuals.text_cursor.blink = false;
 
     ctx.set_visuals(visuals);
 
     ctx.style_mut(|style| {
-        style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-        style.spacing.button_padding = Vec2::new(9.0, 4.0);
-        style.spacing.window_margin = Margin::same(12);
-        style.spacing.scroll.bar_width = 5.5;
-        style.spacing.scroll.floating = true;
+        style.animation_time = 0.0;
+        style.scroll_animation = egui::style::ScrollAnimation::none();
+        style.spacing.item_spacing = Vec2::new(10.0, 8.0);
+        style.spacing.button_padding = Vec2::new(12.0, 6.0);
+        style.spacing.window_margin = Margin::same(16);
+        style.spacing.scroll = egui::style::ScrollStyle::solid();
+        style.spacing.scroll.bar_width = 7.0;
+        style.spacing.scroll.bar_inner_margin = 4.0;
+        style.spacing.scroll.bar_outer_margin = 2.0;
+        style.spacing.scroll.handle_min_length = 24.0;
         style.interaction.tooltip_delay = 0.35;
 
         style.text_styles.insert(
             TextStyle::Heading,
-            FontId::new(15.5, FontFamily::Proportional),
+            FontId::new(18.0, FontFamily::Proportional),
         );
         style.text_styles.insert(
             TextStyle::Body,
-            FontId::new(13.0, FontFamily::Proportional),
+            FontId::new(14.5, FontFamily::Proportional),
         );
         style.text_styles.insert(
             TextStyle::Button,
-            FontId::new(12.2, FontFamily::Proportional),
+            FontId::new(13.5, FontFamily::Proportional),
         );
         style.text_styles.insert(
             TextStyle::Small,
-            FontId::new(11.0, FontFamily::Proportional),
+            FontId::new(12.5, FontFamily::Proportional),
         );
         style.text_styles.insert(
             TextStyle::Monospace,
-            FontId::new(12.0, FontFamily::Monospace),
+            FontId::new(13.5, FontFamily::Monospace),
         );
     });
+}
+
+/// Scroll source configuration disabling kinetic drag-fling smoothing for static precision.
+pub(crate) fn static_scroll_source() -> egui::scroll_area::ScrollSource {
+    egui::scroll_area::ScrollSource {
+        scroll_bar: true,
+        drag: false,
+        mouse_wheel: true,
+    }
 }
 
 /// Linearly blend `fg` over `bg` by `alpha` (`0.0..=1.0`).
@@ -402,7 +431,7 @@ pub fn blend(bg: Color32, fg: Color32, alpha: f32) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
-fn darken(c: Color32, amount: f32) -> Color32 {
+pub(crate) fn darken(c: Color32, amount: f32) -> Color32 {
     let k = (1.0 - amount).clamp(0.0, 1.0);
     Color32::from_rgb(
         (c.r() as f32 * k).round() as u8,
@@ -411,16 +440,16 @@ fn darken(c: Color32, amount: f32) -> Color32 {
     )
 }
 
-fn lighten(c: Color32, amount: f32) -> Color32 {
+pub(crate) fn lighten(c: Color32, amount: f32) -> Color32 {
     blend(c, Color32::WHITE, amount)
 }
 
-/// Paint a crisp 3px rounded left accent rail on a selected row (Linear / Raycast style).
+/// Paint a crisp 2.5px rounded left accent rail on a selected row.
 pub fn paint_selection_rail(ui: &Ui, row_rect: Rect, palette: &RadarPalette) {
-    let v_inset = if row_rect.height() >= 12.0 { 3.0 } else { 1.0 };
+    let v_inset = if row_rect.height() >= 14.0 { 5.0 } else { 1.0 };
     let rail_rect = Rect::from_min_max(
         Pos2::new(row_rect.left() + 1.0, row_rect.top() + v_inset),
-        Pos2::new(row_rect.left() + 4.0, row_rect.bottom() - v_inset),
+        Pos2::new(row_rect.left() + 3.5, row_rect.bottom() - v_inset),
     );
     if rail_rect.height() <= 0.0 || !ui.is_rect_visible(rail_rect) {
         return;
@@ -429,8 +458,67 @@ pub fn paint_selection_rail(ui: &Ui, row_rect: Rect, palette: &RadarPalette) {
         .rect_filled(rail_rect, CornerRadius::same(2), palette.selection_rail);
 }
 
+/// Paint a minimalist 14px vector navigation icon for the sidebar.
+pub fn paint_nav_icon(ui: &Ui, rect: Rect, icon: NavIcon, color: Color32) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let painter = ui.painter();
+    let c = rect.center();
+    let s = rect.width().min(rect.height()) * 0.5;
+    let stroke = Stroke::new(1.35_f32, color);
+
+    match icon {
+        NavIcon::Processes => {
+            // Minimalist terminal/activity pulse frame
+            let box_r = Rect::from_center_size(c, Vec2::new(s * 1.65, s * 1.35));
+            painter.rect_stroke(box_r, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            // Crisp activity pulse inside
+            let pts = vec![
+                Pos2::new(box_r.left() + 2.5, c.y + 0.5),
+                Pos2::new(c.x - 1.8, c.y + 0.5),
+                Pos2::new(c.x - 0.5, c.y - 2.6),
+                Pos2::new(c.x + 1.1, c.y + 2.4),
+                Pos2::new(c.x + 2.3, c.y + 0.5),
+                Pos2::new(box_r.right() - 2.5, c.y + 0.5),
+            ];
+            painter.add(Shape::line(pts, Stroke::new(1.25_f32, color)));
+        }
+        NavIcon::Ports => {
+            // Minimalist socket/network ring + radiating plug nodes
+            let r = s * 0.42;
+            painter.circle_stroke(c, r, stroke);
+            painter.circle_filled(c, 1.3, color);
+            for angle in [0.0_f32, std::f32::consts::FRAC_PI_2, std::f32::consts::PI, 3.0 * std::f32::consts::FRAC_PI_2] {
+                let (sn, cs) = angle.sin_cos();
+                let p0 = Pos2::new(c.x + cs * (r + 0.6), c.y + sn * (r + 0.6));
+                let p1 = Pos2::new(c.x + cs * (s * 0.86), c.y + sn * (s * 0.86));
+                painter.line_segment([p0, p1], Stroke::new(1.3_f32, color));
+            }
+        }
+        NavIcon::Wsl => {
+            // Minimalist isometric container cube
+            let rx = s * 0.72;
+            let ry = s * 0.42;
+            let top = Pos2::new(c.x, c.y - s * 0.78);
+            let right = Pos2::new(c.x + rx, c.y - ry * 0.5);
+            let bot_r = Pos2::new(c.x + rx, c.y + ry * 0.9);
+            let bot = Pos2::new(c.x, c.y + s * 0.78);
+            let bot_l = Pos2::new(c.x - rx, c.y + ry * 0.9);
+            let left = Pos2::new(c.x - rx, c.y - ry * 0.5);
+            let mid = Pos2::new(c.x, c.y + ry * 0.12);
+
+            let hex = vec![top, right, bot_r, bot, bot_l, left];
+            painter.add(Shape::closed_line(hex, stroke));
+            painter.line_segment([left, mid], Stroke::new(1.15_f32, color));
+            painter.line_segment([right, mid], Stroke::new(1.15_f32, color));
+            painter.line_segment([mid, bot], Stroke::new(1.15_f32, color));
+        }
+    }
+}
+
 /// Paint a slim rounded micro progress bar (`2.5px`–`3.5px` tall) for inline RAM/CPU cells
-/// and host telemetry meters.
+/// and sidebar host telemetry meters.
 pub fn paint_micro_bar(ui: &Ui, rect: Rect, ratio: f32, fill: Color32, track: Color32) {
     if rect.width() <= 0.5 || rect.height() <= 0.5 || !ui.is_rect_visible(rect) {
         return;
@@ -475,7 +563,7 @@ pub fn paint_sparkline(
     if samples.is_empty() {
         painter.line_segment(
             [Pos2::new(rect.left(), bottom_y), Pos2::new(rect.right(), bottom_y)],
-            Stroke::new(1.0_f32, stroke.linear_multiply(0.35)),
+            Stroke::new(1.0_f32, stroke.linear_multiply(0.30)),
         );
         return;
     }
@@ -511,7 +599,7 @@ pub fn paint_sparkline(
             .collect()
     };
 
-    // Vertical fading translucent area gradient under the polyline
+    // Subtle fading translucent area gradient under the polyline
     if fill_alpha > 0 && points.len() >= 2 {
         let top_col = Color32::from_rgba_unmultiplied(stroke.r(), stroke.g(), stroke.b(), fill_alpha);
         let bot_col = Color32::TRANSPARENT;
@@ -544,24 +632,22 @@ pub fn paint_sparkline(
                 uv: WHITE_UV,
                 color: bot_col,
             });
-            mesh.indices.extend_from_slice(&[idx, idx + 1, idx + 2, idx, idx + 2, idx + 3]);
+            mesh.indices
+                .extend_from_slice(&[idx, idx + 1, idx + 2, idx, idx + 2, idx + 3]);
         }
         painter.add(Shape::mesh(mesh));
     }
 
-    // Crisp vector telemetry line
     painter.add(Shape::line(points.clone(), Stroke::new(1.5_f32, stroke)));
 
-    // Live endpoint anchor dot with soft halo
     if let Some(&last) = points.last() {
-        painter.circle_filled(last, 4.0, stroke.linear_multiply(0.26));
-        painter.circle_filled(last, 2.0, stroke);
+        painter.circle_filled(last, 3.8, stroke.linear_multiply(0.24));
+        painter.circle_filled(last, 1.9, stroke);
     }
 }
 
-/// Calm-until-hover action button that stays visually quiet at rest (`emphasized == false`)
-/// and smoothly reveals its semantic tint when the row is hovered/selected (`emphasized == true`)
-/// or when directly hovered.
+/// Hover-revealed ghost action button: completely invisible at rest when `emphasized == false`
+/// (eliminating noisy button borders across every table row), cleanly revealed on row hover/selection.
 pub fn ghost_action_button(
     ui: &mut Ui,
     label: &str,
@@ -569,11 +655,11 @@ pub fn ghost_action_button(
     emphasized: bool,
     palette: &RadarPalette,
 ) -> Response {
-    let font = FontId::new(11.2, FontFamily::Proportional);
+    let font = FontId::new(12.5, FontFamily::Proportional);
     let measure = ui
         .painter()
         .layout_no_wrap(label.to_string(), font.clone(), palette.text_primary);
-    let desired = Vec2::new((measure.size().x + 14.0).max(40.0), 22.0);
+    let desired = Vec2::new((measure.size().x + 20.0).max(50.0), 30.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
 
     if ui.is_rect_visible(rect) {
@@ -581,71 +667,175 @@ pub fn ghost_action_button(
         let pressed = response.is_pointer_button_down_on();
         let accent = tone.accent(palette);
 
-        let (fill, border, fg) = if hovered || pressed {
-            match tone {
+        if hovered || pressed {
+            let (fill, border, fg) = match tone {
                 ActionTone::Neutral => (
                     if pressed {
                         palette.bg_chip_active
                     } else {
-                        palette.bg_row_hover
+                        palette.surface_raised
                     },
-                    palette.border_focus,
+                    palette.border_strong,
                     palette.text_primary,
                 ),
                 _ => {
                     if palette.dark_mode {
                         (
-                            blend(palette.bg_elevated, accent, if pressed { 0.34 } else { 0.24 }),
-                            lighten(accent, 0.08),
-                            lighten(accent, 0.24),
+                            blend(palette.bg_elevated, accent, if pressed { 0.30 } else { 0.20 }),
+                            blend(palette.bg_elevated, accent, 0.55),
+                            lighten(accent, 0.22),
                         )
                     } else {
                         (
-                            blend(palette.bg_elevated, accent, if pressed { 0.22 } else { 0.15 }),
-                            accent,
-                            darken(accent, 0.22),
+                            blend(palette.bg_canvas, accent, if pressed { 0.20 } else { 0.13 }),
+                            blend(palette.bg_canvas, accent, 0.45),
+                            darken(accent, 0.18),
                         )
                     }
                 }
-            }
+            };
+            let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+            ui.painter().rect(
+                rect,
+                CornerRadius::same(7),
+                fill,
+                Stroke::new(1.0_f32, border),
+                StrokeKind::Inside,
+            );
+            ui.painter()
+                .galley(rect.center() - galley.size() * 0.5, galley, fg);
         } else if emphasized {
-            match tone {
-                ActionTone::Neutral => (palette.bg_chip, palette.border, palette.text_primary),
+            let (fill, border, fg) = match tone {
+                ActionTone::Neutral => (
+                    palette.surface_raised,
+                    palette.border_subtle,
+                    palette.text_primary,
+                ),
                 _ => {
                     if palette.dark_mode {
                         (
-                            blend(palette.bg_elevated, accent, 0.13),
-                            blend(palette.bg_elevated, accent, 0.42),
+                            blend(palette.bg_canvas, accent, 0.12),
+                            blend(palette.bg_canvas, accent, 0.28),
                             lighten(accent, 0.14),
                         )
                     } else {
                         (
-                            blend(palette.bg_elevated, accent, 0.09),
-                            blend(palette.bg_elevated, accent, 0.34),
-                            darken(accent, 0.16),
+                            blend(palette.bg_canvas, accent, 0.08),
+                            blend(palette.bg_canvas, accent, 0.24),
+                            darken(accent, 0.14),
+                        )
+                    }
+                }
+            };
+            let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+            ui.painter().rect(
+                rect,
+                CornerRadius::same(7),
+                fill,
+                Stroke::new(1.0_f32, border),
+                StrokeKind::Inside,
+            );
+            ui.painter()
+                .galley(rect.center() - galley.size() * 0.5, galley, fg);
+        }
+        // When `!emphasized && !hovered`: paint nothing — serene, clutter-free resting table!
+    }
+
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Card-level action button: calm neutral pill at rest (so cards have discoverable actions
+/// without empty right-margin gaps) that shifts to its semantic `tone` when `emphasized`
+/// (card hovered/selected) or hovered directly.
+pub fn card_action_button(
+    ui: &mut Ui,
+    label: &str,
+    tone: ActionTone,
+    emphasized: bool,
+    palette: &RadarPalette,
+) -> Response {
+    let font = FontId::new(12.5, FontFamily::Proportional);
+    let measure = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), palette.text_primary);
+    let desired = Vec2::new((measure.size().x + 22.0).max(52.0), 30.0);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let pressed = response.is_pointer_button_down_on();
+        let accent = tone.accent(palette);
+
+        let (fill, border, fg) = if hovered || pressed || emphasized {
+            match tone {
+                ActionTone::Neutral => (
+                    if pressed {
+                        palette.bg_chip_active
+                    } else if hovered {
+                        palette.bg_row_hover
+                    } else {
+                        palette.surface_raised
+                    },
+                    palette.border_strong,
+                    palette.text_primary,
+                ),
+                _ => {
+                    let active_strength = hovered || pressed;
+                    if palette.dark_mode {
+                        (
+                            blend(
+                                palette.bg_elevated,
+                                accent,
+                                if pressed {
+                                    0.30
+                                } else if active_strength {
+                                    0.22
+                                } else {
+                                    0.14
+                                },
+                            ),
+                            blend(
+                                palette.bg_elevated,
+                                accent,
+                                if active_strength { 0.55 } else { 0.32 },
+                            ),
+                            lighten(accent, if active_strength { 0.22 } else { 0.14 }),
+                        )
+                    } else {
+                        (
+                            blend(
+                                palette.bg_canvas,
+                                accent,
+                                if pressed {
+                                    0.20
+                                } else if active_strength {
+                                    0.14
+                                } else {
+                                    0.08
+                                },
+                            ),
+                            blend(
+                                palette.bg_canvas,
+                                accent,
+                                if active_strength { 0.45 } else { 0.26 },
+                            ),
+                            darken(accent, if active_strength { 0.18 } else { 0.14 }),
                         )
                     }
                 }
             }
         } else {
-            // Calm resting ghost state: eliminates loud red/orange button walls
-            let quiet_fg = match tone {
-                ActionTone::Neutral => palette.text_muted,
-                _ => {
-                    if palette.dark_mode {
-                        blend(palette.text_muted, accent, 0.16)
-                    } else {
-                        blend(palette.text_secondary, accent, 0.10)
-                    }
-                }
-            };
-            (Color32::TRANSPARENT, palette.border_subtle, quiet_fg)
+            (
+                palette.surface_raised,
+                palette.border_subtle,
+                palette.text_secondary,
+            )
         };
 
         let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
         ui.painter().rect(
             rect,
-            CornerRadius::same(5),
+            CornerRadius::same(7),
             fill,
             Stroke::new(1.0_f32, border),
             StrokeKind::Inside,
@@ -657,8 +847,91 @@ pub fn ghost_action_button(
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Compact sleek host telemetry chip combining a muted label, crisp tabular monospace readout,
-/// and a slim rounded micro progress bar.
+/// Subtle three-dot (`⋯`) action menu trigger replacing exposed destructive row/card buttons.
+pub fn more_actions_button(
+    ui: &mut Ui,
+    emphasized: bool,
+    menu_open: bool,
+    p: &RadarPalette,
+) -> Response {
+    let desired = Vec2::splat(26.0);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let pressed = response.is_pointer_button_down_on();
+        let active = menu_open || pressed;
+
+        let (fill, border, dot_color) = if active {
+            (
+                p.bg_chip_active,
+                blend(p.border, p.accent_sky, 0.55),
+                p.text_primary,
+            )
+        } else if hovered {
+            (p.bg_row_hover, p.border_strong, p.text_primary)
+        } else if emphasized {
+            (p.surface_raised, p.border_subtle, p.text_secondary)
+        } else {
+            (Color32::TRANSPARENT, Color32::TRANSPARENT, p.text_muted)
+        };
+
+        if fill != Color32::TRANSPARENT || border != Color32::TRANSPARENT {
+            ui.painter().rect(
+                rect,
+                CornerRadius::same(6),
+                fill,
+                Stroke::new(1.0_f32, border),
+                StrokeKind::Inside,
+            );
+        }
+
+        let c = rect.center();
+        for dx in [-4.5_f32, 0.0, 4.5] {
+            ui.painter()
+                .circle_filled(Pos2::new(c.x + dx, c.y), 1.35, dot_color);
+        }
+    }
+
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("更多操作（或右键点击行）")
+}
+
+/// Subtle always-visible quiet text/ghost button (used for Inspector `Copy` / `Open` header links).
+pub fn inline_ghost_link(
+    ui: &mut Ui,
+    label: &str,
+    accent: Option<Color32>,
+    p: &RadarPalette,
+) -> Response {
+    let font = FontId::new(12.0, FontFamily::Proportional);
+    let measure = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), p.text_secondary);
+    let desired = Vec2::new(measure.size().x + 12.0, 24.0);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let fg = if hovered {
+            accent.unwrap_or(p.text_primary)
+        } else {
+            p.text_muted
+        };
+        if hovered {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(5), p.bg_row_hover);
+        }
+        let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+        ui.painter()
+            .galley(rect.center() - galley.size() * 0.5, galley, fg);
+    }
+
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Compact host telemetry chip (retained as public theme primitive).
 pub fn host_meter_chip(
     ui: &mut Ui,
     label: &str,
@@ -678,7 +951,7 @@ pub fn host_meter_chip(
         .layout_no_wrap(value_text.to_string(), value_font, palette.text_primary);
 
     let bar_w = 34.0_f32;
-    let bar_h = 3.5_f32;
+    let bar_h = 3.0_f32;
     let pad_x = 8.0_f32;
     let gap_label_val = 5.0_f32;
     let gap_val_bar = 7.0_f32;
@@ -696,15 +969,10 @@ pub fn host_meter_chip(
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        let bg = if palette.dark_mode {
-            palette.bg_recessed
-        } else {
-            palette.surface_raised
-        };
         painter.rect(
             rect,
             CornerRadius::same(6),
-            bg,
+            palette.bg_recessed,
             Stroke::new(1.0_f32, palette.border_subtle),
             StrokeKind::Inside,
         );
@@ -749,27 +1017,24 @@ pub fn paint_theme_icon(ui: &Ui, rect: Rect, dark_mode: bool, color: Color32) {
     }
 
     if dark_mode {
-        // Crisp minimalist Sun (center ring + 8 radial rays)
-        let core_r = r * 0.44;
-        painter.circle_stroke(center, core_r, Stroke::new(1.4_f32, color));
+        let core_r = r * 0.42;
+        painter.circle_stroke(center, core_r, Stroke::new(1.35_f32, color));
 
         let inner_ray = r * 0.72;
-        let outer_ray = r * 1.02;
+        let outer_ray = r * 1.0;
         for i in 0..8 {
             let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
             let (sin, cos) = angle.sin_cos();
             let p0 = Pos2::new(center.x + cos * inner_ray, center.y + sin * inner_ray);
             let p1 = Pos2::new(center.x + cos * outer_ray, center.y + sin * outer_ray);
-            painter.line_segment([p0, p1], Stroke::new(1.35_f32, color));
+            painter.line_segment([p0, p1], Stroke::new(1.3_f32, color));
         }
     } else {
-        // Crisp vector Crescent Moon (exact two-circle intersection outline + subtle fill)
-        paint_crescent_moon(painter, center, r * 0.92, color, true);
+        paint_crescent_moon(painter, center, r * 0.90, color, true);
     }
 }
 
-/// Paint a refined layered Zero-Wake dormant emblem (concentric ambient glow rings + cardinal
-/// radar ticks + calm crescent moon core + dormant pulse blip) for the WSL Stopped card.
+/// Paint a serene layered Zero-Wake dormant emblem for the WSL Stopped state.
 pub fn paint_zero_wake_emblem(ui: &Ui, center: Pos2, radius: f32, palette: &RadarPalette) {
     let bounds = Rect::from_center_size(center, Vec2::splat(radius * 2.2));
     if radius < 4.0 || !ui.is_rect_visible(bounds) {
@@ -777,60 +1042,41 @@ pub fn paint_zero_wake_emblem(ui: &Ui, center: Pos2, radius: f32, palette: &Rada
     }
     let painter = ui.painter();
     let accent = palette.teal;
-    let base = palette.bg_elevated;
+    let base = palette.bg_canvas;
 
-    // Layer 1: Soft outer ambient glow disc + hairline ring
-    let outer_fill = blend(base, accent, if palette.dark_mode { 0.07 } else { 0.05 });
-    let outer_ring = blend(base, accent, if palette.dark_mode { 0.22 } else { 0.20 });
+    let outer_fill = blend(base, accent, if palette.dark_mode { 0.06 } else { 0.04 });
+    let outer_ring = blend(base, accent, if palette.dark_mode { 0.20 } else { 0.18 });
     painter.circle_filled(center, radius, outer_fill);
     painter.circle_stroke(center, radius, Stroke::new(1.0_f32, outer_ring));
 
-    // Layer 2: Middle dormant radar ring + 4 subtle cardinal tick marks
-    let mid_r = radius * 0.72;
-    let mid_fill = blend(base, accent, if palette.dark_mode { 0.11 } else { 0.09 });
-    let mid_ring = blend(base, accent, if palette.dark_mode { 0.34 } else { 0.28 });
+    let mid_r = radius * 0.70;
+    let mid_fill = blend(base, accent, if palette.dark_mode { 0.10 } else { 0.07 });
+    let mid_ring = blend(base, accent, if palette.dark_mode { 0.30 } else { 0.25 });
     painter.circle_filled(center, mid_r, mid_fill);
     painter.circle_stroke(center, mid_r, Stroke::new(1.0_f32, mid_ring));
 
-    let tick_col = blend(base, accent, if palette.dark_mode { 0.42 } else { 0.36 });
-    for i in 0..4 {
-        let angle = (i as f32) * std::f32::consts::FRAC_PI_2;
-        let (sin, cos) = angle.sin_cos();
-        let p0 = Pos2::new(center.x + cos * (mid_r - 3.0), center.y + sin * (mid_r - 3.0));
-        let p1 = Pos2::new(center.x + cos * (mid_r + 3.0), center.y + sin * (mid_r + 3.0));
-        painter.line_segment([p0, p1], Stroke::new(1.1_f32, tick_col));
-    }
-
-    // Layer 3: Elevated central medallion disc
-    let core_r = radius * 0.44;
-    let core_fill = if palette.dark_mode {
-        palette.surface_raised
-    } else {
-        palette.bg_elevated
-    };
-    let core_stroke = blend(base, accent, if palette.dark_mode { 0.60 } else { 0.52 });
+    let core_r = radius * 0.42;
+    let core_fill = palette.bg_elevated;
+    let core_stroke = blend(base, accent, if palette.dark_mode { 0.55 } else { 0.48 });
     painter.circle_filled(center, core_r, core_fill);
-    painter.circle_stroke(center, core_r, Stroke::new(1.3_f32, core_stroke));
+    painter.circle_stroke(center, core_r, Stroke::new(1.25_f32, core_stroke));
 
-    // Calm dormant crescent glyph inside medallion
     let glyph_col = if palette.dark_mode {
         lighten(accent, 0.16)
     } else {
-        darken(accent, 0.12)
+        darken(accent, 0.10)
     };
-    paint_crescent_moon(painter, center, core_r * 0.56, glyph_col, true);
+    paint_crescent_moon(painter, center, core_r * 0.55, glyph_col, true);
 
-    // Subtle dormant satellite indicator blip on the middle ring (-38 deg)
     let blip_angle = -0.66_f32;
     let blip_pos = Pos2::new(
         center.x + mid_r * blip_angle.cos(),
         center.y + mid_r * blip_angle.sin(),
     );
-    painter.circle_filled(blip_pos, 4.6, palette.emerald.linear_multiply(0.24));
-    painter.circle_filled(blip_pos, 2.3, palette.emerald);
+    painter.circle_filled(blip_pos, 4.2, palette.emerald.linear_multiply(0.24));
+    painter.circle_filled(blip_pos, 2.1, palette.emerald);
 }
 
-/// Geometrically exact concave crescent moon rendered via triangle-strip mesh + closed outline.
 fn paint_crescent_moon(
     painter: &egui::Painter,
     center: Pos2,
@@ -838,14 +1084,13 @@ fn paint_crescent_moon(
     color: Color32,
     soft_fill: bool,
 ) {
-    let theta = -std::f32::consts::FRAC_PI_4; // cutout offset toward upper-right
+    let theta = -std::f32::consts::FRAC_PI_4;
     let d = r * 0.64;
     let r2 = r * 0.84;
     let cos_alpha = ((r * r + d * d - r2 * r2) / (2.0 * r * d)).clamp(-1.0, 1.0);
     let alpha = cos_alpha.acos();
 
     let c2 = Pos2::new(center.x + d * theta.cos(), center.y + d * theta.sin());
-
     let outer_start = theta + alpha;
     let outer_end = theta + std::f32::consts::TAU - alpha;
 
@@ -881,7 +1126,7 @@ fn paint_crescent_moon(
     }
 
     if soft_fill {
-        let fill_col = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 38);
+        let fill_col = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 36);
         let mut mesh = Mesh::default();
         for i in 0..STEPS {
             let idx = mesh.vertices.len() as u32;
@@ -911,7 +1156,6 @@ fn paint_crescent_moon(
         painter.add(Shape::mesh(mesh));
     }
 
-    // Closed crisp outline tracing outer arc forward and inner arc back
     let mut outline = Vec::with_capacity(STEPS * 2);
     outline.extend_from_slice(&outer_pts);
     for p in inner_pts.iter().skip(1).take(STEPS.saturating_sub(1)).rev() {
@@ -919,41 +1163,55 @@ fn paint_crescent_moon(
     }
     painter.add(Shape::Path(PathShape::closed_line(
         outline,
-        Stroke::new(1.35_f32, color),
+        Stroke::new(1.3_f32, color),
     )));
 }
 
-/// Render a non-interactive rounded semantic pill badge (runtime, protocol, trust, status).
-///
-/// Uses `layout_no_wrap` + `allocate_exact_size` so the pill always stays tightly sized
-/// inside `right_to_left`, `vertical_centered`, and table cell layouts.
+/// Render a refined **borderless** soft-tinted badge pill (zero harsh outline clutter!).
 pub fn badge_pill(ui: &mut Ui, text: &str, accent: Color32, p: &RadarPalette, mono: bool) {
-    let (bg, border, fg) = p.pill_colors(accent);
+    let (bg, _, fg) = p.pill_colors(accent);
     let font = if mono {
-        FontId::new(10.6, FontFamily::Monospace)
+        FontId::new(11.5, FontFamily::Monospace)
     } else {
-        FontId::new(10.8, FontFamily::Proportional)
+        FontId::new(11.5, FontFamily::Proportional)
     };
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_string(), font, fg);
-    let desired = galley.size() + Vec2::new(12.0, 4.0);
+    let desired = Vec2::new((galley.size().x + 14.0).ceil(), 22.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
 
     if ui.is_rect_visible(rect) {
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(5),
-            bg,
-            Stroke::new(1.0_f32, border),
-            StrokeKind::Inside,
-        );
+        ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
         ui.painter()
             .galley(rect.center() - galley.size() * 0.5, galley, fg);
     }
 }
 
-/// Render a clickable semantic pill (e.g. port badge `:3000` or clickable PPID chip).
+/// Render a quiet inline dot + muted runtime/status label (even calmer than a pill).
+pub fn runtime_tag(ui: &mut Ui, label: &str, accent: Color32, p: &RadarPalette) {
+    let (bg, _, fg) = p.pill_colors(accent);
+    let font = FontId::new(11.5, FontFamily::Proportional);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, fg);
+    let dot_space = 12.0_f32;
+    let desired = Vec2::new((galley.size().x + dot_space + 12.0).ceil(), 22.0);
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+        let dot_pos = Pos2::new(rect.left() + 8.0, rect.center().y);
+        ui.painter().circle_filled(dot_pos, 2.6, accent);
+        ui.painter().galley(
+            Pos2::new(rect.left() + 15.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
+        );
+    }
+}
+
+/// Render a clickable soft-tinted pill (borderless at rest, crisp accent border on hover).
 pub fn clickable_pill(
     ui: &mut Ui,
     text: &str,
@@ -963,41 +1221,38 @@ pub fn clickable_pill(
 ) -> Response {
     let (bg, border, fg) = p.pill_colors(accent);
     let font = if mono {
-        FontId::new(11.0, FontFamily::Monospace)
+        FontId::new(12.5, FontFamily::Monospace)
     } else {
-        FontId::new(11.0, FontFamily::Proportional)
+        FontId::new(12.5, FontFamily::Proportional)
     };
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_string(), font, fg);
-    let desired = galley.size() + Vec2::new(12.0, 4.0);
+    let desired = Vec2::new((galley.size().x + 16.0).ceil(), 26.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
 
     if ui.is_rect_visible(rect) {
-        let fill = if response.hovered() {
-            blend(bg, accent, 0.22)
+        let hovered = response.hovered();
+        let fill = if hovered {
+            blend(bg, accent, 0.20)
         } else {
             bg
         };
-        let stroke_col = if response.hovered() { accent } else { border };
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(5),
-            fill,
-            Stroke::new(1.0_f32, stroke_col),
-            StrokeKind::Inside,
-        );
-        ui.painter().galley(
-            rect.center() - galley.size() * 0.5,
-            galley,
-            fg,
-        );
+        let stroke = if hovered {
+            Stroke::new(1.0_f32, border)
+        } else {
+            Stroke::NONE
+        };
+        ui.painter()
+            .rect(rect, CornerRadius::same(6), fill, stroke, StrokeKind::Inside);
+        ui.painter()
+            .galley(rect.center() - galley.size() * 0.5, galley, fg);
     }
 
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Render a compact styled action button (e.g. `[Kill]`, `[Tree]`, `[Stop]`, `[Start]`).
+/// Render a styled solid or tinted action button (primary CTA in Inspector/modals).
 pub fn action_button(
     ui: &mut Ui,
     label: &str,
@@ -1005,54 +1260,46 @@ pub fn action_button(
     filled: bool,
     p: &RadarPalette,
 ) -> Response {
-    let font = FontId::new(11.3, FontFamily::Proportional);
+    let font = FontId::new(13.0, FontFamily::Proportional);
     let text_color = if filled {
         Color32::WHITE
     } else if p.dark_mode {
-        lighten(accent, 0.14)
+        lighten(accent, 0.16)
     } else {
-        darken(accent, 0.16)
+        darken(accent, 0.14)
     };
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, text_color);
-    let desired = Vec2::new((galley.size().x + 14.0).max(40.0), 22.0);
+    let desired = Vec2::new((galley.size().x + 24.0).max(56.0), 34.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
 
     if ui.is_rect_visible(rect) {
         let (fill, stroke) = if filled {
-            let f = if response.hovered() {
-                blend(accent, Color32::WHITE, 0.14)
+            let f = if response.is_pointer_button_down_on() {
+                darken(accent, 0.10)
+            } else if response.hovered() {
+                blend(accent, Color32::WHITE, 0.10)
             } else {
                 accent
             };
-            (f, Stroke::new(1.0_f32, f))
+            (f, Stroke::NONE)
         } else {
-            let base = if p.dark_mode {
-                blend(p.bg_elevated, accent, 0.12)
-            } else {
-                blend(p.bg_elevated, accent, 0.08)
-            };
             let f = if response.hovered() {
-                blend(p.bg_elevated, accent, if p.dark_mode { 0.26 } else { 0.16 })
+                blend(p.bg_elevated, accent, if p.dark_mode { 0.22 } else { 0.14 })
             } else {
-                base
+                blend(p.bg_elevated, accent, if p.dark_mode { 0.12 } else { 0.08 })
             };
             let s = if response.hovered() {
-                accent
+                Stroke::new(1.0_f32, accent)
             } else {
-                blend(p.bg_elevated, accent, 0.38)
+                Stroke::NONE
             };
-            (f, Stroke::new(1.0_f32, s))
+            (f, s)
         };
 
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(5),
-            fill,
-            stroke,
-            StrokeKind::Inside,
-        );
+        ui.painter()
+            .rect(rect, CornerRadius::same(7), fill, stroke, StrokeKind::Inside);
         ui.painter()
             .galley(rect.center() - galley.size() * 0.5, galley, text_color);
     }
@@ -1060,16 +1307,16 @@ pub fn action_button(
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Render a neutral crisp secondary button (for `[Copy]`, `[Open Folder]`, `[Cancel]`, etc.).
+/// Render a calm neutral secondary button (`Check Status`, `Retry Connection`, etc.).
 pub fn subtle_button(ui: &mut Ui, label: &str, active: bool, p: &RadarPalette) -> Response {
     let fg = if active {
         p.accent_sky
     } else {
         p.text_primary
     };
-    let font = FontId::new(11.8, FontFamily::Proportional);
+    let font = FontId::new(13.0, FontFamily::Proportional);
     let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
-    let desired = Vec2::new(galley.size().x + 16.0, 24.0);
+    let desired = Vec2::new((galley.size().x + 26.0).ceil(), 32.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
 
     if ui.is_rect_visible(rect) {
@@ -1078,18 +1325,18 @@ pub fn subtle_button(ui: &mut Ui, label: &str, active: bool, p: &RadarPalette) -
         } else if response.hovered() {
             p.bg_row_hover
         } else {
-            p.bg_chip
+            p.surface_raised
         };
         let border = if active {
-            p.accent_sky
+            blend(p.border, p.accent_sky, 0.55)
         } else if response.hovered() {
-            p.border_focus
+            p.border_strong
         } else {
-            p.border
+            p.border_subtle
         };
         ui.painter().rect(
             rect,
-            CornerRadius::same(6),
+            CornerRadius::same(7),
             fill,
             Stroke::new(1.0_f32, border),
             StrokeKind::Inside,
@@ -1101,15 +1348,13 @@ pub fn subtle_button(ui: &mut Ui, label: &str, active: bool, p: &RadarPalette) -
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Render a subtle keyboard shortcut keycap (e.g. `Alt+Space`, `Esc`, `/`).
-///
-/// Uses `allocate_exact_size` so it never stretches in `right_to_left` or centered rows.
+/// Render a subtle keyboard shortcut keycap (`Ctrl+K`, `Esc`, `/`).
 pub fn keycap(ui: &mut Ui, label: &str, p: &RadarPalette) {
-    let font = FontId::new(10.2, FontFamily::Monospace);
+    let font = FontId::new(11.0, FontFamily::Monospace);
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), font, p.text_secondary);
-    let desired = galley.size() + Vec2::new(10.0, 4.0);
+        .layout_no_wrap(label.to_string(), font, p.text_muted);
+    let desired = Vec2::new((galley.size().x + 11.0).ceil(), 20.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
 
     if ui.is_rect_visible(rect) {
@@ -1120,51 +1365,500 @@ pub fn keycap(ui: &mut Ui, label: &str, p: &RadarPalette) {
         };
         ui.painter().rect(
             rect,
-            CornerRadius::same(4),
+            CornerRadius::same(5),
             fill,
-            Stroke::new(1.0_f32, p.border),
+            Stroke::new(1.0_f32, p.border_subtle),
             StrokeKind::Inside,
         );
         ui.painter()
-            .galley(rect.center() - galley.size() * 0.5, galley, p.text_secondary);
+            .galley(rect.center() - galley.size() * 0.5, galley, p.text_muted);
     }
 }
 
-/// Paint a tiny crisp vector Radar emblem (concentric rings + sweep line + blip).
-pub fn paint_radar_emblem(ui: &mut Ui, size: f32, p: &RadarPalette) {
+/// Paint a native OS executable icon when available, or a clean minimalist pure-vector glyph
+/// (never synthetic letter monograms).
+pub fn paint_process_icon(
+    ui: &mut Ui,
+    icon: Option<&egui::TextureHandle>,
+    category: DevCategory,
+    has_ports: bool,
+    size: f32,
+    p: &RadarPalette,
+) -> Rect {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return rect;
+    }
+
+    if let Some(tex) = icon {
+        let tex_sz = tex.size_vec2();
+        let tw = tex_sz.x.max(1.0);
+        let th = tex_sz.y.max(1.0);
+        let scale = (rect.width() / tw).min(rect.height() / th);
+        let img_rect = Rect::from_center_size(rect.center(), Vec2::new(tw * scale, th * scale));
+        ui.painter().image(
+            tex.id(),
+            img_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        return rect;
+    }
+
+    let painter = ui.painter();
+    if size >= 24.0 {
+        let radius = ((size * 0.25).round() as u8).clamp(5, 8);
+        painter.rect(
+            rect,
+            CornerRadius::same(radius),
+            p.bg_recessed,
+            Stroke::new(1.0_f32, p.border_subtle),
+            StrokeKind::Inside,
+        );
+    }
+
+    let base_col = p.category_color(category);
+    let fg = if p.dark_mode {
+        lighten(base_col, 0.16)
+    } else {
+        darken(base_col, 0.16)
+    };
+    let c = rect.center();
+    let r = if size >= 24.0 {
+        size * 0.26
+    } else {
+        size * 0.36
+    };
+    let sw = if size >= 24.0 { 1.35_f32 } else { 1.15_f32 };
+    let stroke = Stroke::new(sw, fg);
+
+    match category {
+        DevCategory::Terminal => {
+            let box_r = Rect::from_center_size(c, Vec2::new(r * 2.1, r * 1.65));
+            painter.rect_stroke(box_r, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            painter.add(Shape::line(
+                vec![
+                    Pos2::new(c.x - r * 0.55, c.y - r * 0.28),
+                    Pos2::new(c.x - r * 0.12, c.y + 0.05),
+                    Pos2::new(c.x - r * 0.55, c.y + r * 0.38),
+                ],
+                stroke,
+            ));
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + r * 0.05, c.y + r * 0.36),
+                    Pos2::new(c.x + r * 0.55, c.y + r * 0.36),
+                ],
+                stroke,
+            );
+        }
+        DevCategory::Database => {
+            let w = r * 1.65;
+            let cap_r = Rect::from_center_size(
+                Pos2::new(c.x, c.y - r * 0.52),
+                Vec2::new(w, r * 0.56),
+            );
+            painter.rect_stroke(cap_r, CornerRadius::same(3), stroke, StrokeKind::Inside);
+            let lx = c.x - w * 0.5;
+            let rx = c.x + w * 0.5;
+            painter.line_segment(
+                [Pos2::new(lx, c.y - r * 0.52), Pos2::new(lx, c.y + r * 0.62)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(rx, c.y - r * 0.52), Pos2::new(rx, c.y + r * 0.62)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(lx, c.y + r * 0.12), Pos2::new(rx, c.y + r * 0.12)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(lx, c.y + r * 0.62), Pos2::new(rx, c.y + r * 0.62)],
+                stroke,
+            );
+        }
+        DevCategory::Container | DevCategory::Wsl => {
+            let top = Pos2::new(c.x, c.y - r * 0.96);
+            let right = Pos2::new(c.x + r * 0.86, c.y - r * 0.44);
+            let bot_r = Pos2::new(c.x + r * 0.86, c.y + r * 0.44);
+            let bot = Pos2::new(c.x, c.y + r * 0.96);
+            let bot_l = Pos2::new(c.x - r * 0.86, c.y + r * 0.44);
+            let left = Pos2::new(c.x - r * 0.86, c.y - r * 0.44);
+            painter.add(Shape::closed_line(
+                vec![top, right, bot_r, bot, bot_l, left],
+                stroke,
+            ));
+            let thin = Stroke::new((sw - 0.15).max(1.0), fg);
+            painter.line_segment([left, c], thin);
+            painter.line_segment([right, c], thin);
+            painter.line_segment([c, bot], thin);
+        }
+        DevCategory::WebServer => {
+            let rad = r * 0.92;
+            painter.circle_stroke(c, rad, stroke);
+            painter.line_segment(
+                [Pos2::new(c.x - rad, c.y), Pos2::new(c.x + rad, c.y)],
+                Stroke::new((sw - 0.2).max(1.0), fg),
+            );
+            painter.line_segment(
+                [Pos2::new(c.x, c.y - rad), Pos2::new(c.x, c.y + rad)],
+                Stroke::new((sw - 0.2).max(1.0), fg),
+            );
+        }
+        DevCategory::Editor => {
+            let box_r = Rect::from_center_size(c, Vec2::new(r * 2.0, r * 1.65));
+            painter.rect_stroke(box_r, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            let split_x = box_r.left() + box_r.width() * 0.34;
+            painter.line_segment(
+                [
+                    Pos2::new(split_x, box_r.top()),
+                    Pos2::new(split_x, box_r.bottom()),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(split_x + r * 0.28, c.y - r * 0.22),
+                    Pos2::new(box_r.right() - r * 0.28, c.y - r * 0.22),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(split_x + r * 0.28, c.y + r * 0.24),
+                    Pos2::new(box_r.right() - r * 0.44, c.y + r * 0.24),
+                ],
+                stroke,
+            );
+        }
+        DevCategory::BuildTool => {
+            let w = r * 0.96;
+            let h = r * 0.48;
+            let top_y = c.y - r * 0.26;
+            painter.add(Shape::closed_line(
+                vec![
+                    Pos2::new(c.x, top_y - h),
+                    Pos2::new(c.x + w, top_y),
+                    Pos2::new(c.x, top_y + h),
+                    Pos2::new(c.x - w, top_y),
+                ],
+                stroke,
+            ));
+            painter.add(Shape::line(
+                vec![
+                    Pos2::new(c.x - w, c.y + r * 0.30),
+                    Pos2::new(c.x, c.y + r * 0.78),
+                    Pos2::new(c.x + w, c.y + r * 0.30),
+                ],
+                stroke,
+            ));
+        }
+        DevCategory::NodeJs
+        | DevCategory::Python
+        | DevCategory::Rust
+        | DevCategory::Go
+        | DevCategory::Java
+        | DevCategory::Ruby
+        | DevCategory::Php
+        | DevCategory::DotNet => {
+            if has_ports {
+                let top_r = Rect::from_center_size(
+                    Pos2::new(c.x, c.y - r * 0.42),
+                    Vec2::new(r * 1.95, r * 0.62),
+                );
+                let bot_r = Rect::from_center_size(
+                    Pos2::new(c.x, c.y + r * 0.42),
+                    Vec2::new(r * 1.95, r * 0.62),
+                );
+                painter.rect_stroke(top_r, CornerRadius::same(2), stroke, StrokeKind::Inside);
+                painter.rect_stroke(bot_r, CornerRadius::same(2), stroke, StrokeKind::Inside);
+                painter.circle_filled(Pos2::new(top_r.left() + r * 0.35, top_r.center().y), 1.3, fg);
+                painter.circle_filled(Pos2::new(bot_r.left() + r * 0.35, bot_r.center().y), 1.3, fg);
+            } else {
+                painter.add(Shape::line(
+                    vec![
+                        Pos2::new(c.x - r * 0.48, c.y - r * 0.42),
+                        Pos2::new(c.x - r * 0.88, c.y),
+                        Pos2::new(c.x - r * 0.48, c.y + r * 0.42),
+                    ],
+                    stroke,
+                ));
+                painter.add(Shape::line(
+                    vec![
+                        Pos2::new(c.x + r * 0.48, c.y - r * 0.42),
+                        Pos2::new(c.x + r * 0.88, c.y),
+                        Pos2::new(c.x + r * 0.48, c.y + r * 0.42),
+                    ],
+                    stroke,
+                ));
+                painter.line_segment(
+                    [
+                        Pos2::new(c.x + r * 0.20, c.y - r * 0.56),
+                        Pos2::new(c.x - r * 0.20, c.y + r * 0.56),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        DevCategory::System | DevCategory::Other => {
+            let box_r = Rect::from_center_size(c, Vec2::new(r * 1.95, r * 1.60));
+            painter.rect_stroke(box_r, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            let bar_y = box_r.top() + box_r.height() * 0.32;
+            painter.line_segment(
+                [Pos2::new(box_r.left(), bar_y), Pos2::new(box_r.right(), bar_y)],
+                Stroke::new((sw - 0.15).max(1.0), fg),
+            );
+        }
+    }
+
+    rect
+}
+
+/// Legacy rounded icon slot wrapper (delegates cleanly to vector [`paint_process_icon`]).
+#[allow(dead_code)]
+pub fn paint_app_avatar_tile(
+    ui: &mut Ui,
+    category: DevCategory,
+    _title_hint: &str,
+    size: f32,
+    p: &RadarPalette,
+) -> Rect {
+    paint_process_icon(ui, None, category, false, size, p)
+}
+
+/// Produce an immediately scannable `(friendly_title, plain_english_purpose)` pair for a process
+/// (without raw CLI flags, paths, or PID noise).
+pub fn human_purpose_and_title(proc: &ProcessInfo) -> (String, String) {
+    let lower_name = proc.name.to_ascii_lowercase();
+    let lower_cmd = proc
+        .cmdline
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let project = proc
+        .dev
+        .project_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let titled = |role: &str| -> (String, String) {
+        if let Some(proj) = project {
+            (proj.to_string(), role.to_string())
+        } else {
+            (role.to_string(), proc.dev.category.display_name().to_string())
+        }
+    };
+
+    if lower_cmd.contains("next") && lower_cmd.contains("dev") {
+        return titled("Next.js 开发服务");
+    }
+    if lower_cmd.contains("vite") {
+        return titled("Vite 开发服务");
+    }
+    if lower_cmd.contains("uvicorn") {
+        return titled("FastAPI / Uvicorn 服务");
+    }
+    if lower_cmd.contains("pytest") {
+        let title = project.map_or_else(|| "Pytest".to_string(), |p| format!("{p} 测试"));
+        return (title, "Pytest 测试监控".to_string());
+    }
+    if lower_cmd.contains("celery") {
+        return titled("Celery 后台任务");
+    }
+    if lower_cmd.contains("tsx") {
+        return titled("TypeScript 服务");
+    }
+    if lower_name.contains("postgres") {
+        return ("PostgreSQL".to_string(), "本地数据库".to_string());
+    }
+    if lower_name.contains("redis") {
+        let title = if proc.origin.is_wsl() {
+            "Redis (WSL)"
+        } else {
+            "Redis"
+        };
+        return (title.to_string(), "内存缓存".to_string());
+    }
+    if lower_name.contains("rust-analyzer") {
+        let sub = match project {
+            Some(proj) => format!("Rust 语言服务 · {proj}"),
+            None => "Rust 语言服务".to_string(),
+        };
+        return ("Rust Analyzer".to_string(), sub);
+    }
+    if lower_cmd.contains("gradledaemon") || lower_cmd.contains("gradle") {
+        let sub = match project {
+            Some(proj) => format!("Java 构建缓存 · {proj}"),
+            None => "Java 构建缓存".to_string(),
+        };
+        return ("Gradle Daemon".to_string(), sub);
+    }
+    if lower_name.starts_with("bun") {
+        return titled("Bun 热重载服务");
+    }
+    if lower_cmd.contains("rails") {
+        return titled("Ruby on Rails 服务");
+    }
+    if lower_name.contains("ngrok") {
+        let sub = match project {
+            Some(proj) => format!("本地 HTTP 隧道 · {proj}"),
+            None => "本地 HTTP 隧道".to_string(),
+        };
+        return ("ngrok Tunnel".to_string(), sub);
+    }
+    if lower_name == "code.exe" || lower_name == "code" {
+        let sub = match project {
+            Some(proj) => format!("代码编辑器 · {proj}"),
+            None => "代码编辑器".to_string(),
+        };
+        return ("VS Code".to_string(), sub);
+    }
+    if lower_name.contains("cursor") && proc.dev.category == DevCategory::Editor {
+        let sub = match project {
+            Some(proj) => format!("AI 代码编辑器 · {proj}"),
+            None => "AI 代码编辑器".to_string(),
+        };
+        return ("Cursor".to_string(), sub);
+    }
+    if lower_name.contains("windowsterminal") || lower_name == "wt.exe" {
+        return ("Windows Terminal".to_string(), "终端".to_string());
+    }
+    if lower_name.contains("com.docker.backend") || lower_name == "dockerd" {
+        return ("Docker Desktop".to_string(), "容器引擎".to_string());
+    }
+    if lower_name.starts_with("vmmem") {
+        return ("WSL2 Linux VM".to_string(), "WSL2 虚拟机内存".to_string());
+    }
+    if lower_name.starts_with("radar-api") {
+        return titled("Rust API 服务");
+    }
+    if lower_name.starts_with("gateway") || proc.dev.category == DevCategory::Go {
+        return titled("Go 服务");
+    }
+    if lower_name == "chrome.exe" || lower_name == "msedge.exe" {
+        let app = if lower_name == "chrome.exe" {
+            "Google Chrome"
+        } else {
+            "Microsoft Edge"
+        };
+        return (app.to_string(), "浏览器".to_string());
+    }
+    if matches!(lower_name.as_str(), "nginx" | "nginx.exe") {
+        return ("Nginx".to_string(), "反向代理 / Web 服务".to_string());
+    }
+    if matches!(lower_name.as_str(), "caddy" | "caddy.exe") {
+        return ("Caddy".to_string(), "Web 服务".to_string());
+    }
+    if matches!(lower_name.as_str(), "traefik" | "traefik.exe") {
+        return ("Traefik".to_string(), "边缘路由代理".to_string());
+    }
+    if matches!(lower_name.as_str(), "haproxy" | "haproxy.exe") {
+        return ("HAProxy".to_string(), "负载均衡代理".to_string());
+    }
+
+    let badge = if proc.dev.badge.is_empty() {
+        proc.dev.category.display_name()
+    } else {
+        proc.dev.badge.as_str()
+    };
+    let compact = compact_dev_title(badge, proc.display_title()).to_string();
+    let role = if !proc.ports.is_empty() {
+        format!("{badge} 服务")
+    } else if let Some(proj) = project {
+        format!("{badge} · {proj}")
+    } else if let Some(desc) = proc.description.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        desc.to_string()
+    } else {
+        proc.dev.category.display_name().to_string()
+    };
+    let is_dev_runtime_or_build = matches!(
+        proc.dev.category,
+        DevCategory::NodeJs
+            | DevCategory::Python
+            | DevCategory::Rust
+            | DevCategory::Go
+            | DevCategory::Java
+            | DevCategory::Ruby
+            | DevCategory::Php
+            | DevCategory::DotNet
+            | DevCategory::BuildTool
+    );
+    if is_dev_runtime_or_build {
+        if let Some(proj) = project {
+            if !compact.eq_ignore_ascii_case(proj) {
+                return (proj.to_string(), format!("{badge} · {compact}"));
+            }
+        }
+    }
+    (compact, role)
+}
+
+/// Paint a crisp 15×13 native sidebar panel toggle icon.
+pub fn paint_sidebar_toggle_icon(ui: &Ui, rect: Rect, open: bool, color: Color32) {
     if !ui.is_rect_visible(rect) {
         return;
     }
     let painter = ui.painter();
-    let center = rect.center();
-    let radius = size * 0.46;
-
-    // Outer dark/tinted disc
-    let disc_fill = blend(p.bg_canvas, p.accent_sky, if p.dark_mode { 0.14 } else { 0.12 });
-    painter.circle_filled(center, radius, disc_fill);
-    painter.circle_stroke(center, radius, Stroke::new(1.2_f32, p.accent_sky));
-    painter.circle_stroke(
-        center,
-        radius * 0.58,
-        Stroke::new(1.0_f32, blend(p.bg_canvas, p.accent_sky, 0.45)),
-    );
-
-    // Radar sweep line at -40 deg
-    let angle = -0.70_f32;
-    let tip = Pos2::new(
-        center.x + radius * 0.88 * angle.cos(),
-        center.y + radius * 0.88 * angle.sin(),
-    );
-    painter.line_segment([center, tip], Stroke::new(1.5_f32, p.accent_sky));
-
-    // Center dot + glowing emerald target blip
-    painter.circle_filled(center, 1.8, p.accent_sky);
-    let blip = Pos2::new(center.x + radius * 0.42, center.y - radius * 0.34);
-    painter.circle_filled(blip, 2.2, p.emerald);
+    let box_r = Rect::from_center_size(rect.center(), Vec2::new(15.0, 13.0));
+    painter.rect_stroke(box_r, CornerRadius::same(2), Stroke::new(1.3_f32, color), StrokeKind::Inside);
+    let split_x = box_r.left() + 5.0;
+    if open {
+        let rail = Rect::from_min_max(
+            Pos2::new(box_r.left() + 1.5, box_r.top() + 1.5),
+            Pos2::new(split_x, box_r.bottom() - 1.5),
+        );
+        painter.rect_filled(rail, CornerRadius::same(1), color);
+    } else {
+        painter.line_segment(
+            [Pos2::new(split_x, box_r.top() + 1.5), Pos2::new(split_x, box_r.bottom() - 1.5)],
+            Stroke::new(1.2_f32, color),
+        );
+    }
 }
 
-/// Paint a crisp small search magnifier icon.
+/// Clean borderless monospace port text with subtle hover highlight (flush-left text so columns & KV rows align pixel-for-pixel).
+pub fn clickable_inline_port(
+    ui: &mut Ui,
+    text: &str,
+    color: Color32,
+    p: &RadarPalette,
+) -> Response {
+    let font = FontId::new(12.8, FontFamily::Monospace);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, color);
+    let desired = Vec2::new(galley.size().x.ceil(), 22.0);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        if hovered {
+            let hover_fill = blend(p.bg_elevated, color, if p.dark_mode { 0.16 } else { 0.11 });
+            ui.painter()
+                .rect_filled(rect.expand2(Vec2::new(4.0, 0.0)), CornerRadius::same(4), hover_fill);
+        }
+        let fg = if hovered {
+            if p.dark_mode { lighten(color, 0.16) } else { darken(color, 0.12) }
+        } else {
+            color
+        };
+        let draw_g = if hovered {
+            ui.painter()
+                .layout_no_wrap(text.to_string(), FontId::new(12.8, FontFamily::Monospace), fg)
+        } else {
+            galley
+        };
+        ui.painter().galley(
+            Pos2::new(rect.left(), rect.center().y - draw_g.size().y * 0.5),
+            draw_g,
+            fg,
+        );
+    }
+
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Paint a crisp minimalist search magnifier icon.
 pub fn paint_search_icon(ui: &mut Ui, size: f32, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     if !ui.is_rect_visible(rect) {
@@ -1173,13 +1867,13 @@ pub fn paint_search_icon(ui: &mut Ui, size: f32, color: Color32) {
     let painter = ui.painter();
     let r = size * 0.28;
     let c = Pos2::new(rect.left() + size * 0.40, rect.top() + size * 0.40);
-    painter.circle_stroke(c, r, Stroke::new(1.5_f32, color));
+    painter.circle_stroke(c, r, Stroke::new(1.4_f32, color));
     let start = Pos2::new(c.x + r * 0.72, c.y + r * 0.72);
     let end = Pos2::new(rect.right() - size * 0.14, rect.bottom() - size * 0.14);
-    painter.line_segment([start, end], Stroke::new(1.6_f32, color));
+    painter.line_segment([start, end], Stroke::new(1.5_f32, color));
 }
 
-/// Paint a small solid status indicator dot (with optional subtle halo ring).
+/// Paint a small solid status indicator dot (with optional soft halo).
 pub fn paint_status_dot(ui: &mut Ui, color: Color32, halo: bool) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
     if !ui.is_rect_visible(rect) {
@@ -1188,14 +1882,14 @@ pub fn paint_status_dot(ui: &mut Ui, color: Color32, halo: bool) {
     let painter = ui.painter();
     let center = rect.center();
     if halo {
-        painter.circle_filled(center, 4.8, color.linear_multiply(0.30));
+        painter.circle_filled(center, 4.4, color.linear_multiply(0.24));
     }
-    painter.circle_filled(center, 3.0, color);
+    painter.circle_filled(center, 2.6, color);
 }
 
 /// Paint a small collapse/expand chevron (`expanded`: downward, collapsed: rightward).
 pub fn paint_tree_chevron(ui: &mut Ui, expanded: bool, color: Color32) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let c = rect.center();
         let col = if response.hovered() {
@@ -1227,8 +1921,7 @@ pub fn paint_tree_chevron(ui: &mut Ui, expanded: bool, color: Color32) -> Respon
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Strip redundant leading `"{badge} · "` prefix from `dev.title` when the runtime pill is
-/// already rendered beside it (e.g. `[Node]` + `"next dev"` instead of `[Node] Node · next dev`).
+/// Strip redundant leading `"{badge} · "` prefix from `dev.title` when the runtime tag is shown.
 pub fn compact_dev_title<'a>(badge: &str, display_title: &'a str) -> &'a str {
     if !badge.is_empty() {
         if let Some(rest) = display_title.strip_prefix(badge) {
@@ -1242,20 +1935,20 @@ pub fn compact_dev_title<'a>(badge: &str, display_title: &'a str) -> &'a str {
     display_title
 }
 
-/// Paint a centered section empty state with title and subtitle.
+/// Paint a serene centered empty state.
 pub fn empty_state(ui: &mut Ui, title: &str, subtitle: &str, p: &RadarPalette) {
-    ui.add_space(48.0);
+    ui.add_space(72.0);
     ui.vertical_centered(|ui| {
         ui.label(
             RichText::new(title)
-                .size(14.5)
+                .size(17.5)
                 .strong()
                 .color(p.text_primary),
         );
-        ui.add_space(4.0);
+        ui.add_space(8.0);
         ui.label(
             RichText::new(subtitle)
-                .size(12.2)
+                .size(13.5)
                 .color(p.text_muted),
         );
     });
@@ -1267,10 +1960,10 @@ pub fn card_frame(p: &RadarPalette) -> egui::Frame {
         .fill(p.bg_elevated)
         .stroke(Stroke::new(1.0_f32, p.border_subtle))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(12))
+        .inner_margin(Margin::same(14))
 }
 
-/// Helper for rendering a compact metric tile in the inspector or status cards.
+/// Helper for rendering a compact metric tile.
 pub fn metric_tile(
     ui: &mut Ui,
     label: &str,
@@ -1279,27 +1972,27 @@ pub fn metric_tile(
     p: &RadarPalette,
     width: f32,
 ) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 44.0), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 46.0), Sense::hover());
     if ui.is_rect_visible(rect) {
         ui.painter().rect(
             rect,
-            CornerRadius::same(6),
+            CornerRadius::same(7),
             p.surface_raised,
             Stroke::new(1.0_f32, p.border_subtle),
             StrokeKind::Inside,
         );
         ui.painter().text(
-            Pos2::new(rect.left() + 8.0, rect.top() + 7.0),
+            Pos2::new(rect.left() + 10.0, rect.top() + 7.0),
             Align2::LEFT_TOP,
             label,
-            FontId::new(10.2, FontFamily::Proportional),
+            FontId::new(10.0, FontFamily::Proportional),
             p.text_muted,
         );
         ui.painter().text(
-            Pos2::new(rect.left() + 8.0, rect.bottom() - 7.0),
+            Pos2::new(rect.left() + 10.0, rect.bottom() - 7.0),
             Align2::LEFT_BOTTOM,
             value,
-            FontId::new(12.6, FontFamily::Monospace),
+            FontId::new(12.8, FontFamily::Monospace),
             value_color,
         );
     }
@@ -1340,14 +2033,14 @@ pub fn paint_sort_arrow(ui: &mut Ui, descending: bool, color: Color32) {
     let c = rect.center();
     let pts = if descending {
         vec![
-            Pos2::new(c.x - 3.2, c.y - 1.5),
-            Pos2::new(c.x + 3.2, c.y - 1.5),
-            Pos2::new(c.x, c.y + 2.5),
+            Pos2::new(c.x - 3.0, c.y - 1.5),
+            Pos2::new(c.x + 3.0, c.y - 1.5),
+            Pos2::new(c.x, c.y + 2.3),
         ]
     } else {
         vec![
-            Pos2::new(c.x - 3.2, c.y + 2.0),
-            Pos2::new(c.x + 3.2, c.y + 2.0),
+            Pos2::new(c.x - 3.0, c.y + 1.8),
+            Pos2::new(c.x + 3.0, c.y + 1.8),
             Pos2::new(c.x, c.y - 2.0),
         ]
     };
@@ -1389,16 +2082,18 @@ mod tests {
     #[test]
     fn dark_and_light_palettes_meet_wcag_aa_text_contrast() {
         for p in [RadarPalette::DARK, RadarPalette::LIGHT] {
-            for surface in [p.bg_canvas, p.bg_elevated, p.surface_raised] {
+            for surface in [p.bg_sidebar, p.bg_canvas, p.bg_elevated, p.surface_raised] {
                 assert!(
                     contrast_ratio(p.text_primary, surface) >= 12.0,
-                    "primary text contrast too low (dark={})",
-                    p.dark_mode
+                    "primary text contrast too low (dark={}): {:.2}",
+                    p.dark_mode,
+                    contrast_ratio(p.text_primary, surface)
                 );
                 assert!(
                     contrast_ratio(p.text_secondary, surface) >= 6.0,
-                    "secondary text contrast too low (dark={})",
-                    p.dark_mode
+                    "secondary text contrast too low (dark={}): {:.2}",
+                    p.dark_mode,
+                    contrast_ratio(p.text_secondary, surface)
                 );
                 assert!(
                     contrast_ratio(p.text_muted, surface) >= 4.5,
@@ -1442,11 +2137,27 @@ mod tests {
                     }
 
                     let _ = host_meter_chip(ui, "RAM", "42%", 0.42, p.accent_sky, &p);
-                    let icon_rect = Rect::from_min_size(Pos2::new(10.0, 150.0), Vec2::splat(18.0));
+                    let icon_rect = Rect::from_min_size(Pos2::new(10.0, 150.0), Vec2::splat(16.0));
                     paint_theme_icon(ui, icon_rect, dark, p.text_primary);
+                    paint_nav_icon(ui, icon_rect, NavIcon::Processes, p.text_primary);
+                    paint_nav_icon(ui, icon_rect, NavIcon::Ports, p.text_primary);
+                    paint_nav_icon(ui, icon_rect, NavIcon::Wsl, p.text_primary);
+                    runtime_tag(ui, "Node", p.emerald, &p);
                     paint_zero_wake_emblem(ui, Pos2::new(80.0, 210.0), 32.0, &p);
                 });
             });
+        }
+    }
+
+    #[test]
+    fn theme_disables_all_animations_cursor_blink_and_floating_scrollbars() {
+        let ctx = egui::Context::default();
+        for dark in [true, false] {
+            apply_theme_mode(&ctx, dark);
+            let style = ctx.style();
+            assert_eq!(style.animation_time, 0.0);
+            assert!(!style.spacing.scroll.floating);
+            assert!(!style.visuals.text_cursor.blink);
         }
     }
 }

@@ -14,13 +14,17 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
 use radar_core::{
     is_wsl_vm_process, ActionExecutor, ActionOutcome, ActionRequest, DemoDataProvider,
     ProcessCollector, ProcessInfo, ProcessOrigin, SystemSnapshot, WslHostStatus, WslManager,
 };
+use radar_win::icons::{ExtractedIcon, IconExtractorCache, MAX_CACHED_KEYS};
 use radar_win::{WindowsActionExecutor, WindowsCollector};
 use radar_wsl_host::{AgentBinarySource, NativeWslManager, WslConfig};
+
+/// Maximum newly seen executables extracted per collector snapshot tick.
+pub const MAX_ICONS_PER_TICK: usize = 32;
 
 /// Environment variable overriding the location of the static Linux `radar-wsl-agent` binary.
 pub const ENV_WSL_AGENT_PATH: &str = "RADAR_WSL_AGENT_PATH";
@@ -30,6 +34,8 @@ pub const ENV_WSL_AGENT_PATH: &str = "RADAR_WSL_AGENT_PATH";
 pub enum CollectorCommand {
     /// Window transitioned hidden -> visible (or live resumed); collect immediately if visible.
     Wake,
+    /// A brand-new window session was created from tray; clear icon dedupe cache and refresh once.
+    WakeForNewWindow,
     /// Window was hidden; immediately transition to indefinite parked `recv()` with zero timers.
     Park,
     /// Force an immediate snapshot collection (even when paused).
@@ -48,6 +54,15 @@ pub enum CollectorCommand {
 pub enum CollectorEvent {
     Snapshot(Arc<SystemSnapshot>),
     ActionResult(ActionOutcome),
+    Icons(Vec<(String, Arc<ExtractedIcon>)>),
+}
+
+/// Coalesced events drained atomically on the UI thread.
+#[derive(Debug, Default)]
+pub struct DrainedEvents {
+    pub snapshot: Option<Arc<SystemSnapshot>>,
+    pub outcomes: Vec<ActionOutcome>,
+    pub icons: Vec<(String, Arc<ExtractedIcon>)>,
 }
 
 /// Owned collector/WSL/action backend moved onto the background thread.
@@ -61,6 +76,7 @@ pub enum CollectorBackend {
         wsl: Box<dyn WslManager>,
         executor: Box<dyn ActionExecutor>,
         last_host_processes: Vec<ProcessInfo>,
+        icon_cache: IconExtractorCache,
     },
 }
 
@@ -94,6 +110,7 @@ impl CollectorBackend {
             wsl: Box::new(wsl),
             executor: Box::new(WindowsActionExecutor::new()),
             last_host_processes: Vec::new(),
+            icon_cache: IconExtractorCache::new(),
         }
     }
 
@@ -109,6 +126,31 @@ impl CollectorBackend {
             wsl,
             executor,
             last_host_processes: Vec::new(),
+            icon_cache: IconExtractorCache::new(),
+        }
+    }
+
+    /// Extract newly seen local `.exe` icons for `snapshot` (no-op in demo backend).
+    pub fn extract_new_icons(
+        &mut self,
+        snapshot: &SystemSnapshot,
+        max_per_tick: usize,
+    ) -> Vec<(String, Arc<ExtractedIcon>)> {
+        let _ = MAX_CACHED_KEYS;
+        match self {
+            CollectorBackend::Demo { .. } => Vec::new(),
+            CollectorBackend::Native { icon_cache, .. } => icon_cache
+                .extract_new_for_snapshot(snapshot, max_per_tick)
+                .into_iter()
+                .map(|(k, icon)| (k, Arc::new(icon)))
+                .collect(),
+        }
+    }
+
+    /// Reset per-session extracted icon cache (e.g. before a new window opens from tray).
+    pub fn reset_icon_cache(&mut self) {
+        if let CollectorBackend::Native { icon_cache, .. } = self {
+            icon_cache.clear();
         }
     }
 
@@ -171,20 +213,26 @@ impl CollectorBackend {
                     ProcessOrigin::Windows => {
                         executor.kill_host_process(&target, last_host_processes, mode, scope)
                     }
-                    ProcessOrigin::Wsl(distro) => wsl.kill_wsl_process(
-                        distro,
-                        target.pid,
-                        target.start_time_ticks,
-                        mode,
-                        scope,
-                    ),
+                    ProcessOrigin::Wsl(distro) => {
+                        wsl.ensure_distro_pipe_for_action(distro, last_host_processes);
+                        wsl.kill_wsl_process(
+                            distro,
+                            target.pid,
+                            target.start_time_ticks,
+                            mode,
+                            scope,
+                        )
+                    }
                 },
                 ActionRequest::ContainerAction {
                     distro,
                     runtime,
                     container_id,
                     action,
-                } => wsl.container_action(&distro, runtime, &container_id, action),
+                } => {
+                    wsl.ensure_distro_pipe_for_action(&distro, last_host_processes);
+                    wsl.container_action(&distro, runtime, &container_id, action)
+                }
                 ActionRequest::OpenFolder { path, origin } => executor.open_folder(&path, &origin),
                 ActionRequest::CopyText { text } => Ok(ActionOutcome::success(
                     format!("Copied {} chars", text.len()),
@@ -197,6 +245,44 @@ impl CollectorBackend {
         match result {
             Ok(outcome) => outcome,
             Err(err) => ActionOutcome::failure(err.to_string()),
+        }
+    }
+
+    /// Park only WSL pipes while UI is visible + paused (preserves `last_host_processes`
+    /// so user actions on already-listed host processes remain instant).
+    pub fn on_pause(&mut self) {
+        match self {
+            CollectorBackend::Demo { provider, .. } => {
+                WslManager::on_park(provider);
+            }
+            CollectorBackend::Native { wsl, .. } => {
+                wsl.on_park();
+            }
+        }
+    }
+
+    /// Release large OS/WSL buffers and pipes while hidden in the tray.
+    ///
+    /// Backends repopulate cleanly on the next [`Self::collect_snapshot`].
+    pub fn on_park(&mut self) {
+        match self {
+            CollectorBackend::Demo { provider, .. } => {
+                ProcessCollector::on_park(provider);
+                WslManager::on_park(provider);
+            }
+            CollectorBackend::Native {
+                collector,
+                wsl,
+                last_host_processes,
+                icon_cache,
+                ..
+            } => {
+                collector.on_park();
+                wsl.on_park();
+                last_host_processes.clear();
+                last_host_processes.shrink_to_fit();
+                icon_cache.clear();
+            }
         }
     }
 
@@ -213,6 +299,7 @@ impl CollectorBackend {
 pub struct CollectorRuntime {
     cmd_tx: Sender<CollectorCommand>,
     event_rx: Receiver<CollectorEvent>,
+    shutdown_done_rx: Receiver<()>,
     window_visible: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     join_handle: Option<JoinHandle<()>>,
@@ -233,15 +320,31 @@ impl CollectorRuntime {
     ) -> Self {
         let (cmd_tx, cmd_rx) = unbounded::<CollectorCommand>();
         let (event_tx, event_rx) = unbounded::<CollectorEvent>();
+        let (shutdown_done_tx, shutdown_done_rx) = bounded::<()>(1);
 
         let thread_visible = Arc::clone(&window_visible);
         let thread_paused = Arc::clone(&paused);
 
+        struct ShutdownGuard<'a> {
+            backend: &'a mut CollectorBackend,
+            done_tx: Sender<()>,
+        }
+        impl Drop for ShutdownGuard<'_> {
+            fn drop(&mut self) {
+                self.backend.shutdown();
+                let _ = self.done_tx.try_send(());
+            }
+        }
+
         let join_handle = thread::Builder::new()
             .name("radar-collector".to_string())
             .spawn(move || {
+                let guard = ShutdownGuard {
+                    backend: &mut backend,
+                    done_tx: shutdown_done_tx,
+                };
                 run_collector_loop(
-                    &mut backend,
+                    guard.backend,
                     interval,
                     collect_immediately,
                     &thread_visible,
@@ -250,13 +353,13 @@ impl CollectorRuntime {
                     &event_tx,
                     &on_update,
                 );
-                backend.shutdown();
             })
             .expect("failed to spawn radar-collector thread");
 
         Self {
             cmd_tx,
             event_rx,
+            shutdown_done_rx,
             window_visible,
             paused,
             join_handle: Some(join_handle),
@@ -264,8 +367,30 @@ impl CollectorRuntime {
     }
 
     /// Clone the command sender for tray/hotkey event handlers.
+    #[allow(dead_code)]
     pub fn cmd_sender(&self) -> Sender<CollectorCommand> {
         self.cmd_tx.clone()
+    }
+
+    /// Notify the collector that a brand-new window opened from the tray and needs a fresh
+    /// snapshot + icon batch even if previously paused or parked mid-burst.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn wake_for_new_window(&self) {
+        self.window_visible.store(true, Ordering::Release);
+        let _ = self.cmd_tx.send(CollectorCommand::WakeForNewWindow);
+    }
+
+    /// Notify the collector that the window became visible and needs an immediate snapshot
+    /// (coalesced into a single command so rapid reopen never triggers duplicate polls).
+    #[allow(dead_code)]
+    pub fn wake_and_refresh(&self) {
+        self.window_visible.store(true, Ordering::Release);
+        let cmd = if self.paused.load(Ordering::Acquire) {
+            CollectorCommand::RefreshNow
+        } else {
+            CollectorCommand::Wake
+        };
+        let _ = self.cmd_tx.send(cmd);
     }
 
     /// Notify the collector that the window became visible and should immediately refresh.
@@ -276,6 +401,7 @@ impl CollectorRuntime {
     }
 
     /// Park the collector immediately with zero timers while hidden in tray.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn park(&self) {
         self.window_visible.store(false, Ordering::Release);
         let _ = self.cmd_tx.send(CollectorCommand::Park);
@@ -301,26 +427,38 @@ impl CollectorRuntime {
         }
     }
 
-    /// Drain all queued collector events, returning the newest snapshot (if any) and all action outcomes.
-    pub fn drain_events(&self) -> (Option<Arc<SystemSnapshot>>, Vec<ActionOutcome>) {
-        let mut latest_snapshot = None;
-        let mut outcomes = Vec::new();
+    /// Drain all queued collector events, returning the newest snapshot (if any), action
+    /// outcomes, and any newly extracted `.exe` icons.
+    pub fn drain_events(&self) -> DrainedEvents {
+        let mut drained = DrainedEvents::default();
 
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
-                CollectorEvent::Snapshot(snap) => latest_snapshot = Some(snap),
-                CollectorEvent::ActionResult(outcome) => outcomes.push(outcome),
+                CollectorEvent::Snapshot(snap) => drained.snapshot = Some(snap),
+                CollectorEvent::ActionResult(outcome) => drained.outcomes.push(outcome),
+                CollectorEvent::Icons(batch) => drained.icons.extend(batch),
             }
         }
 
-        (latest_snapshot, outcomes)
+        drained
     }
 
-    /// Gracefully stop the background thread and clean up WSL pipes.
+    /// Gracefully stop the background thread and clean up WSL pipes (bounded 400ms wait).
     pub fn shutdown(&mut self) {
+        self.shutdown_bounded(Duration::from_millis(400));
+    }
+
+    /// Stop the background thread, waiting at most `timeout` for it to signal completion.
+    ///
+    /// If the thread has not finished (e.g. a wedged WSL/OS call), the handle is detached so
+    /// application exit can never hang indefinitely.
+    pub fn shutdown_bounded(&mut self, timeout: Duration) {
         let _ = self.cmd_tx.send(CollectorCommand::Shutdown);
         if let Some(handle) = self.join_handle.take() {
-            let _ = handle.join();
+            if self.shutdown_done_rx.recv_timeout(timeout).is_ok() {
+                let _ = handle.join();
+            }
+            // Otherwise drop `handle`, detaching the thread cleanly.
         }
     }
 }
@@ -344,8 +482,15 @@ fn run_collector_loop(
 ) {
     let push_snapshot = |backend: &mut CollectorBackend| {
         let snap = Arc::new(backend.collect_snapshot());
-        let _ = event_tx.send(CollectorEvent::Snapshot(snap));
+        let _ = event_tx.send(CollectorEvent::Snapshot(Arc::clone(&snap)));
         (on_update)();
+        if window_visible.load(Ordering::Acquire) {
+            let icons = backend.extract_new_icons(&snap, MAX_ICONS_PER_TICK);
+            if !icons.is_empty() {
+                let _ = event_tx.send(CollectorEvent::Icons(icons));
+                (on_update)();
+            }
+        }
     };
 
     if collect_immediately
@@ -386,6 +531,7 @@ fn run_collector_loop(
                     backend,
                     &mut interval,
                     window_visible,
+                    paused,
                     event_tx,
                     on_update,
                     cmd_rx,
@@ -398,11 +544,13 @@ fn run_collector_loop(
 }
 
 /// Process a command (plus any immediately coalesced commands). Returns `false` on shutdown.
+#[allow(clippy::too_many_arguments)]
 fn handle_command(
     first_cmd: CollectorCommand,
     backend: &mut CollectorBackend,
     interval: &mut Duration,
     window_visible: &AtomicBool,
+    paused: &AtomicBool,
     event_tx: &Sender<CollectorEvent>,
     on_update: &Arc<dyn Fn() + Send + Sync>,
     cmd_rx: &Receiver<CollectorCommand>,
@@ -412,41 +560,88 @@ fn handle_command(
         pending.push(next);
     }
 
+    if pending
+        .iter()
+        .any(|c| matches!(c, CollectorCommand::Shutdown))
+    {
+        return false;
+    }
+
+    let mut saw_park = false;
+    let mut reset_icons = false;
     let mut need_snapshot = false;
+    let mut explicit_refresh = false;
 
     for cmd in pending {
         match cmd {
             CollectorCommand::Shutdown => return false,
             CollectorCommand::Park => {
-                // Nothing to do — next loop iteration will see the updated AtomicBool and park.
+                saw_park = true;
+                need_snapshot = false;
+                explicit_refresh = false;
             }
             CollectorCommand::SetInterval(dur) => {
                 *interval = dur;
             }
             CollectorCommand::Wake => {
+                saw_park = false;
+                if window_visible.load(Ordering::Acquire) && !paused.load(Ordering::Acquire) {
+                    need_snapshot = true;
+                }
+            }
+            CollectorCommand::WakeForNewWindow => {
+                saw_park = false;
+                reset_icons = true;
                 if window_visible.load(Ordering::Acquire) {
+                    explicit_refresh = true;
                     need_snapshot = true;
                 }
             }
             CollectorCommand::RefreshNow => {
+                explicit_refresh = true;
                 need_snapshot = true;
             }
             CollectorCommand::ExecuteAction(req) => {
                 if matches!(req, ActionRequest::RefreshNow) {
+                    explicit_refresh = true;
                     need_snapshot = true;
                 } else {
                     let outcome = backend.execute_action(req);
                     let _ = event_tx.send(CollectorEvent::ActionResult(outcome));
+                    explicit_refresh = true;
                     need_snapshot = true;
                 }
             }
         }
     }
 
-    if need_snapshot {
+    if reset_icons {
+        backend.reset_icon_cache();
+    }
+
+    let visible_now = window_visible.load(Ordering::Acquire);
+    let paused_now = paused.load(Ordering::Acquire);
+    if need_snapshot && (explicit_refresh || (visible_now && !paused_now)) {
         let snap = Arc::new(backend.collect_snapshot());
-        let _ = event_tx.send(CollectorEvent::Snapshot(snap));
+        let _ = event_tx.send(CollectorEvent::Snapshot(Arc::clone(&snap)));
         (on_update)();
+        if window_visible.load(Ordering::Acquire) {
+            let icons = backend.extract_new_icons(&snap, MAX_ICONS_PER_TICK);
+            if !icons.is_empty() {
+                let _ = event_tx.send(CollectorEvent::Icons(icons));
+                (on_update)();
+            }
+        }
+    }
+
+    if !visible_now {
+        if saw_park || need_snapshot {
+            // Guarantee OS buffers and WSL pipes stay released when hidden in tray.
+            backend.on_park();
+        }
+    } else if paused_now && (saw_park || need_snapshot) {
+        // Also close persistent WSL pipes when paused so WSL agent stops polling in background.
+        backend.on_pause();
     }
 
     true
@@ -650,8 +845,8 @@ mod tests {
         }
         assert!(polls.load(Ordering::SeqCst) >= 1);
         assert!(repaints.load(Ordering::SeqCst) >= 1);
-        let (snap, _) = runtime.drain_events();
-        assert!(snap.is_some());
+        let events = runtime.drain_events();
+        assert!(events.snapshot.is_some());
 
         // Hide again -> parks and stops polling.
         runtime.park();
@@ -715,11 +910,11 @@ mod tests {
         while (got_outcome.is_none() || got_snap.is_none())
             && std::time::Instant::now() < deadline
         {
-            let (snap, outcomes) = runtime.drain_events();
-            if snap.is_some() {
-                got_snap = snap;
+            let drained = runtime.drain_events();
+            if drained.snapshot.is_some() {
+                got_snap = drained.snapshot;
             }
-            if let Some(o) = outcomes.into_iter().next() {
+            if let Some(o) = drained.outcomes.into_iter().next() {
                 got_outcome = Some(o);
             }
             thread::sleep(Duration::from_millis(10));
@@ -847,5 +1042,155 @@ mod tests {
         assert_eq!(polls.load(Ordering::SeqCst), count_when_paused);
 
         runtime.shutdown();
+    }
+
+    #[test]
+    fn rapid_park_wake_cycles_recover_and_stop_cleanly() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let repaints = Arc::new(AtomicUsize::new(0));
+        let shutdown_called = Arc::new(AtomicBool::new(false));
+        let visible = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
+
+        let backend = CollectorBackend::custom(
+            Box::new(CountingCollector {
+                polls: Arc::clone(&polls),
+            }),
+            Box::new(CountingWsl {
+                shutdown_called: Arc::clone(&shutdown_called),
+            }),
+            Box::new(DummyExecutor),
+        );
+
+        let repaints_cb = Arc::clone(&repaints);
+        let mut runtime = CollectorRuntime::spawn(
+            backend,
+            Duration::from_millis(30),
+            Arc::clone(&visible),
+            Arc::clone(&paused),
+            false,
+            Arc::new(move || {
+                repaints_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        // Rapid close -> reopen -> close and reopen bursts.
+        for _ in 0..20 {
+            runtime.park();
+            runtime.wake();
+            runtime.refresh_now();
+            runtime.wake();
+            runtime.refresh_now();
+            runtime.park();
+        }
+        // End hidden: allow queue to settle and verify zero background polling while parked.
+        thread::sleep(Duration::from_millis(60));
+        let parked_polls = polls.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            parked_polls,
+            "collector must stay parked with zero polls after rapid close/reopen bursts"
+        );
+        let _ = runtime.drain_events();
+
+        // Final rapid wake -> must deliver a fresh snapshot cleanly even after Park+WakeForNewWindow.
+        let before = polls.load(Ordering::SeqCst);
+        runtime.park();
+        runtime.wake_for_new_window();
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while polls.load(Ordering::SeqCst) == before && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(polls.load(Ordering::SeqCst) > before);
+        let drained = runtime.drain_events();
+        assert!(drained.snapshot.is_some());
+
+        runtime.shutdown();
+        assert!(shutdown_called.load(Ordering::SeqCst));
+    }
+
+    struct PausableWsl {
+        shutdown_called: Arc<AtomicBool>,
+        park_calls: Arc<AtomicUsize>,
+    }
+
+    impl WslManager for PausableWsl {
+        fn poll(
+            &mut self,
+            _host_processes: &[ProcessInfo],
+        ) -> (WslHostStatus, Vec<WslDistroSnapshot>) {
+            (WslHostStatus::Sleeping, Vec::new())
+        }
+
+        fn kill_wsl_process(
+            &mut self,
+            _distro: &str,
+            _pid: u32,
+            _start_time_ticks: u64,
+            _mode: KillMode,
+            _scope: KillScope,
+        ) -> Result<ActionOutcome, CoreError> {
+            Ok(ActionOutcome::success("ok", vec![]))
+        }
+
+        fn container_action(
+            &mut self,
+            _distro: &str,
+            _runtime: ContainerRuntime,
+            _container_id: &str,
+            _action: ContainerActionKind,
+        ) -> Result<ActionOutcome, CoreError> {
+            Ok(ActionOutcome::success("ok", vec![]))
+        }
+
+        fn on_park(&mut self) {
+            self.park_calls.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn shutdown(&mut self) {
+            self.shutdown_called.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn sync_paused_parks_wsl_pipes_even_while_window_is_visible() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let park_calls = Arc::new(AtomicUsize::new(0));
+        let shutdown_called = Arc::new(AtomicBool::new(false));
+        let visible = Arc::new(AtomicBool::new(true));
+        let paused = Arc::new(AtomicBool::new(false));
+
+        let backend = CollectorBackend::custom(
+            Box::new(CountingCollector {
+                polls: Arc::clone(&polls),
+            }),
+            Box::new(PausableWsl {
+                shutdown_called: Arc::clone(&shutdown_called),
+                park_calls: Arc::clone(&park_calls),
+            }),
+            Box::new(DummyExecutor),
+        );
+
+        let mut runtime = CollectorRuntime::spawn(
+            backend,
+            Duration::from_secs(5),
+            visible,
+            paused,
+            true,
+            Arc::new(|| {}),
+        );
+
+        runtime.sync_paused(true);
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while park_calls.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            park_calls.load(Ordering::SeqCst) >= 1,
+            "pausing while window is visible must park WSL pipes"
+        );
+        runtime.shutdown();
+        assert!(shutdown_called.load(Ordering::SeqCst));
     }
 }

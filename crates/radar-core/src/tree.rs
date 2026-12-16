@@ -22,7 +22,7 @@ pub struct TreeRow {
 }
 
 /// Parent-child hierarchy built over a slice of [`ProcessInfo`] records.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ProcessTree {
     /// Maps `(origin, pid)` -> index in the original slice.
     index_by_key: HashMap<(ProcessOrigin, u32), usize>,
@@ -34,44 +34,73 @@ pub struct ProcessTree {
     roots: Vec<usize>,
     /// Cached identities for safe post-order tree-kill lookups.
     identities: Vec<ProcessIdentity>,
+    /// Precomputed descendant count for each node (O(1) lookup).
+    descendant_counts: Vec<usize>,
+    /// Precomputed inclusive subtree RSS/working-set bytes for each node (O(1) lookup).
+    subtree_memory: Vec<u64>,
+    /// Precomputed inclusive subtree CPU percentage for each node (O(1) lookup).
+    subtree_cpu: Vec<f32>,
 }
 
 impl ProcessTree {
-    /// Build a process tree from a slice of processes (may mix Windows and WSL origins).
+    /// Build a process tree from a slice of owned processes without cloning records.
     pub fn build(processes: &[ProcessInfo]) -> Self {
+        let refs: Vec<&ProcessInfo> = processes.iter().collect();
+        Self::build_refs(&refs)
+    }
+
+    /// Build a process tree directly from borrowed `&ProcessInfo` references (zero `ProcessInfo` clones).
+    pub fn build_refs(processes: &[&ProcessInfo]) -> Self {
         let n = processes.len();
         let mut index_by_key: HashMap<(ProcessOrigin, u32), usize> = HashMap::with_capacity(n);
         let mut identities = Vec::with_capacity(n);
 
-        for (i, p) in processes.iter().enumerate() {
+        for (i, &p) in processes.iter().enumerate() {
             index_by_key.insert((p.origin.clone(), p.pid), i);
             identities.push(p.identity());
         }
 
         let mut parent: Vec<Option<usize>> = vec![None; n];
-        for (i, child) in processes.iter().enumerate() {
+        for (i, &child) in processes.iter().enumerate() {
             if child.ppid == 0 || child.ppid == child.pid {
                 continue;
             }
             if let Some(&p_idx) = index_by_key.get(&(child.origin.clone(), child.ppid)) {
-                let candidate_parent = &processes[p_idx];
+                let candidate_parent = processes[p_idx];
                 if parent_started_before_child(candidate_parent, child) {
                     parent[i] = Some(p_idx);
                 }
             }
         }
 
-        // Break any cycles (e.g., from racy snapshots or reused PIDs without timestamps).
+        // Break any cycles in O(n) by severing the cycle-closing parent edge inside the cycle
+        // itself so non-cyclic descendants feeding into the cycle retain their parent link.
+        let mut visit_state = vec![0u8; n]; // 0 = unvisited, 1 = on active path, 2 = cycle-free
+        let mut path = Vec::new();
         for start in 0..n {
-            let mut visited = HashSet::new();
+            if visit_state[start] != 0 {
+                continue;
+            }
+            path.clear();
             let mut cur = Some(start);
             while let Some(node) = cur {
-                if !visited.insert(node) {
-                    // Cycle detected: detach `start` as a root to break the loop cleanly.
-                    parent[start] = None;
-                    break;
+                match visit_state[node] {
+                    0 => {
+                        visit_state[node] = 1;
+                        path.push(node);
+                        cur = parent[node];
+                    }
+                    1 => {
+                        if let Some(&prev) = path.last() {
+                            parent[prev] = None;
+                        }
+                        break;
+                    }
+                    _ => break,
                 }
-                cur = parent[node];
+            }
+            for &node in &path {
+                visit_state[node] = 2;
             }
         }
 
@@ -85,12 +114,44 @@ impl ProcessTree {
             }
         }
 
+        // Iterative post-order pass precomputes descendant counts and subtree telemetry in O(n).
+        let mut descendant_counts = vec![0usize; n];
+        let mut subtree_memory = vec![0u64; n];
+        let mut subtree_cpu = vec![0.0f32; n];
+        let mut stack: Vec<(usize, bool)> = Vec::new();
+        for &root in &roots {
+            stack.push((root, false));
+            while let Some((node, expanded)) = stack.pop() {
+                if !expanded {
+                    stack.push((node, true));
+                    for &child in &children[node] {
+                        stack.push((child, false));
+                    }
+                } else {
+                    let mut desc = 0usize;
+                    let mut mem = processes[node].memory_bytes;
+                    let mut cpu = processes[node].cpu_percent;
+                    for &child in &children[node] {
+                        desc = desc.saturating_add(1).saturating_add(descendant_counts[child]);
+                        mem = mem.saturating_add(subtree_memory[child]);
+                        cpu += subtree_cpu[child];
+                    }
+                    descendant_counts[node] = desc;
+                    subtree_memory[node] = mem;
+                    subtree_cpu[node] = cpu;
+                }
+            }
+        }
+
         Self {
             index_by_key,
             children,
             parent,
             roots,
             identities,
+            descendant_counts,
+            subtree_memory,
+            subtree_cpu,
         }
     }
 
@@ -128,6 +189,43 @@ impl ProcessTree {
             .iter()
             .filter_map(|&c| processes.get(c))
             .collect()
+    }
+
+    /// Direct children of `(origin, pid)` from a borrowed slice built with [`Self::build_refs`].
+    pub fn children_of_refs<'a>(
+        &self,
+        processes: &[&'a ProcessInfo],
+        origin: &ProcessOrigin,
+        pid: u32,
+    ) -> Vec<&'a ProcessInfo> {
+        let Some(idx) = self.index_of(origin, pid) else {
+            return Vec::new();
+        };
+        self.children[idx]
+            .iter()
+            .filter_map(|&c| processes.get(c).copied())
+            .collect()
+    }
+
+    /// Precomputed identity for `idx` in the original process slice.
+    pub fn identity_at(&self, idx: usize) -> Option<&ProcessIdentity> {
+        self.identities.get(idx)
+    }
+
+    /// Precomputed O(1) descendant count for `idx`.
+    pub fn descendant_count_by_index(&self, idx: usize) -> usize {
+        self.descendant_counts.get(idx).copied().unwrap_or(0)
+    }
+
+    /// Precomputed O(1) descendant count for `(origin, pid)`.
+    pub fn descendant_count(&self, origin: &ProcessOrigin, pid: u32) -> usize {
+        self.index_of(origin, pid)
+            .map_or(0, |i| self.descendant_count_by_index(i))
+    }
+
+    /// Precomputed O(1) inclusive subtree memory (bytes) for `idx`.
+    pub fn subtree_memory_by_index(&self, idx: usize) -> u64 {
+        self.subtree_memory.get(idx).copied().unwrap_or(0)
     }
 
     /// Return the target process and all of its descendants in **bottom-up (post-order)**
@@ -191,34 +289,30 @@ impl ProcessTree {
         }
     }
 
-    /// Total memory (bytes) across a process and all its descendants.
+    /// Total memory (bytes) across a process and all its descendants (O(1) cached lookup).
     pub fn subtree_memory_bytes(
         &self,
-        processes: &[ProcessInfo],
+        _processes: &[ProcessInfo],
         origin: &ProcessOrigin,
         root_pid: u32,
     ) -> u64 {
-        self.subtree_indices(origin, root_pid)
-            .into_iter()
-            .filter_map(|i| processes.get(i))
-            .fold(0u64, |acc, p| acc.saturating_add(p.memory_bytes))
+        self.index_of(origin, root_pid)
+            .map_or(0, |i| self.subtree_memory_by_index(i))
     }
 
-    /// Total CPU percentage across a process and all its descendants.
+    /// Total CPU percentage across a process and all its descendants (O(1) cached lookup).
     pub fn subtree_cpu_percent(
         &self,
-        processes: &[ProcessInfo],
+        _processes: &[ProcessInfo],
         origin: &ProcessOrigin,
         root_pid: u32,
     ) -> f32 {
-        self.subtree_indices(origin, root_pid)
-            .into_iter()
-            .filter_map(|i| processes.get(i))
-            .map(|p| p.cpu_percent)
-            .sum()
+        self.index_of(origin, root_pid)
+            .and_then(|i| self.subtree_cpu.get(i).copied())
+            .unwrap_or(0.0)
     }
 
-    /// Flatten the entire forest into pre-order [`TreeRow`] entries for UI tree views.
+    /// Flatten the entire forest into pre-order [`TreeRow`] entries for UI tree views in O(n).
     pub fn flatten_with_depth(&self) -> Vec<TreeRow> {
         let mut rows = Vec::with_capacity(self.identities.len());
         let mut visited = HashSet::new();
@@ -226,17 +320,6 @@ impl ProcessTree {
             self.flatten_node(root, 0, &mut visited, &mut rows);
         }
         rows
-    }
-
-    fn count_descendants(&self, idx: usize, visited: &mut HashSet<usize>) -> usize {
-        if !visited.insert(idx) {
-            return 0;
-        }
-        let mut count = 0;
-        for &child in &self.children[idx] {
-            count += 1 + self.count_descendants(child, visited);
-        }
-        count
     }
 
     fn flatten_node(
@@ -249,12 +332,11 @@ impl ProcessTree {
         if !visited.insert(idx) {
             return;
         }
-        let desc = self.count_descendants(idx, &mut HashSet::new());
         rows.push(TreeRow {
             index: idx,
             depth,
             has_children: !self.children[idx].is_empty(),
-            descendant_count: desc,
+            descendant_count: self.descendant_counts[idx],
         });
         for &child in &self.children[idx] {
             self.flatten_node(child, depth + 1, visited, rows);
@@ -385,5 +467,42 @@ mod tests {
         let tree = ProcessTree::build(&procs);
         let flat = tree.flatten_with_depth();
         assert_eq!(flat.len(), 2);
+    }
+
+    #[test]
+    fn breaks_cycle_without_detaching_non_cycle_descendant() {
+        // C(30) -> A(10) -> B(20) -> A(10): C is NOT part of the cycle and must stay child of A.
+        let procs = vec![
+            proc_node(30, 10, ProcessOrigin::Windows, 10_000, 100),
+            proc_node(10, 20, ProcessOrigin::Windows, 10_000, 200),
+            proc_node(20, 10, ProcessOrigin::Windows, 10_000, 300),
+        ];
+        let tree = ProcessTree::build(&procs);
+        let c_idx = tree.index_of(&ProcessOrigin::Windows, 30).unwrap();
+        let a_idx = tree.index_of(&ProcessOrigin::Windows, 10).unwrap();
+        assert_eq!(tree.parent_index(c_idx), Some(a_idx));
+        assert_eq!(tree.roots().len(), 1);
+        assert_eq!(tree.flatten_with_depth().len(), 3);
+        assert_eq!(tree.subtree_memory_by_index(tree.roots()[0]), 600);
+        assert_eq!(tree.descendant_count_by_index(tree.roots()[0]), 2);
+    }
+
+    #[test]
+    fn build_refs_precomputes_cached_counts_memory_and_cpu() {
+        let procs = vec![
+            proc_node(10, 1, ProcessOrigin::Windows, 10_000, 100),
+            proc_node(20, 10, ProcessOrigin::Windows, 11_000, 250),
+        ];
+        let refs: Vec<&ProcessInfo> = procs.iter().collect();
+        let tree = ProcessTree::build_refs(&refs);
+        assert_eq!(tree.descendant_count(&ProcessOrigin::Windows, 10), 1);
+        assert_eq!(tree.descendant_count(&ProcessOrigin::Windows, 20), 0);
+        assert_eq!(
+            tree.subtree_memory_bytes(&procs, &ProcessOrigin::Windows, 10),
+            350
+        );
+        assert!(
+            (tree.subtree_cpu_percent(&procs, &ProcessOrigin::Windows, 10) - 3.0).abs() < 1e-4
+        );
     }
 }

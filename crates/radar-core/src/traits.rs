@@ -128,6 +128,11 @@ impl ActionOutcome {
 /// Native host OS process & listening-port collector (implemented by `radar-win` and `DemoDataProvider`).
 pub trait ProcessCollector: Send {
     fn collect_host(&mut self) -> Result<HostSnapshot, CoreError>;
+
+    /// Release large reusable buffers/caches while hidden in the tray.
+    ///
+    /// Default is a no-op; backends repopulate cleanly on the next [`Self::collect_host`].
+    fn on_park(&mut self) {}
 }
 
 /// Zero-wake WSL2 monitor & command bridge (implemented by `radar-wsl-host` and `DemoDataProvider`).
@@ -159,6 +164,12 @@ pub trait WslManager: Send {
 
     /// Gracefully shut down any persistent WSL agent pipes.
     fn shutdown(&mut self);
+
+    /// Release persistent pipes/threads while hidden in the tray; re-attaches on next poll.
+    fn on_park(&mut self) {}
+
+    /// Ensure an active distro pipe is attached before executing an action while paused.
+    fn ensure_distro_pipe_for_action(&mut self, _distro: &str, _host_processes: &[ProcessInfo]) {}
 }
 
 /// Host process & shell action executor (implemented by `radar-win` and `DemoDataProvider`).
