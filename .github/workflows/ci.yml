@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-test-and-musl-agent:
+    name: Linux Tests, Clippy & Static Musl WSL Agent
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux GUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libgl1-mesa-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace
+
+      - name: Run Clippy (Linux)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build static musl radar-wsl-agent
+        run: |
+          cargo build --release -p radar-wsl-agent --target x86_64-unknown-linux-musl
+          file target/x86_64-unknown-linux-musl/release/radar-wsl-agent
+          ls -lh target/x86_64-unknown-linux-musl/release/radar-wsl-agent
+
+      - name: Upload radar-wsl-agent artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: radar-wsl-agent-linux-x86_64-musl
+          path: target/x86_64-unknown-linux-musl/release/radar-wsl-agent
+          if-no-files-found: error
+
+  windows-gnu-cross:
+    name: Windows Cross-Build (x86_64-pc-windows-gnu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MinGW-w64 cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mingw-w64
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: x86_64-pc-windows-gnu
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy (Windows GNU target)
+        run: cargo clippy --workspace --exclude radar-wsl-agent --target x86_64-pc-windows-gnu -- -D warnings
+
+      - name: Build release radar-app.exe (Windows GNU)
+        run: |
+          cargo build --release -p radar-app --target x86_64-pc-windows-gnu
+          file target/x86_64-pc-windows-gnu/release/radar-app.exe
+          ls -lh target/x86_64-pc-windows-gnu/release/radar-app.exe
+
+      - name: Upload radar-app.exe (GNU) artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: radar-app-windows-x86_64-gnu
+          path: target/x86_64-pc-windows-gnu/release/radar-app.exe
+          if-no-files-found: error
+
+  windows-native-msvc:
+    name: Windows Native Tests & Release Build (MSVC)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Windows unit tests
+        run: cargo test --workspace --exclude radar-wsl-agent
+
+      - name: Build release radar-app.exe (Windows MSVC)
+        run: cargo build --release -p radar-app
+
+      - name: Upload radar-app.exe (MSVC) artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: radar-app-windows-x86_64-msvc
+          path: target/release/radar-app.exe
+          if-no-files-found: error
