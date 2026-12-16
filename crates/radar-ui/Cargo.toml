@@ -1,0 +1,11 @@
+[package]
+name = "radar-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Raycast/OrbStack-inspired egui presentation layer for Dev Process Radar."
+
+[dependencies]
+radar-core = { workspace = true }
+egui = { workspace = true }
+egui_extras = { workspace = true }

@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/radar-core",
+    "crates/radar-win",
+    "crates/radar-wsl-agent",
+    "crates/radar-wsl-host",
+    "crates/radar-ui",
+    "crates/radar-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+radar-core = { path = "crates/radar-core" }
+radar-win = { path = "crates/radar-win" }
+radar-wsl-host = { path = "crates/radar-wsl-host" }
+radar-ui = { path = "crates/radar-ui" }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2"
+crossbeam-channel = "0.5"
+libc = "0.2"
+
+egui = { version = "0.33", features = ["default_fonts"] }
+egui_extras = { version = "0.33", default-features = false }
+eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+
+windows-sys = "0.61"
+tray-icon = "0.28"
+global-hotkey = "0.11"
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1
+
+[profile.release.package.radar-wsl-agent]
+opt-level = "z"

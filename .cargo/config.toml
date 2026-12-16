@@ -1,0 +1,9 @@
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
+ar = "x86_64-w64-mingw32-ar"
+
+[target.x86_64-unknown-linux-musl]
+# Uses Rust's built-in rust-lld and self-contained musl CRT for static binaries
+# without requiring host musl-tools.
+linker = "rust-lld"
+rustflags = ["-C", "target-feature=+crt-static"]

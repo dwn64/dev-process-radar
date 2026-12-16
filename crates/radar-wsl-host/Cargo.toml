@@ -1,0 +1,16 @@
+[package]
+name = "radar-wsl-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-wake Windows WSL2 detector and persistent single-pipe JSONL host manager."
+
+[dependencies]
+radar-core = { workspace = true }
+serde_json = { workspace = true }
+crossbeam-channel = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_System_Threading",
+] }
