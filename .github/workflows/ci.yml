@@ -50,6 +50,7 @@ jobs:
       - name: Build static musl radar-wsl-agent
         run: |
           cargo build --release -p radar-wsl-agent --target x86_64-unknown-linux-musl
+          strip --strip-all target/x86_64-unknown-linux-musl/release/radar-wsl-agent
           file target/x86_64-unknown-linux-musl/release/radar-wsl-agent
           ls -lh target/x86_64-unknown-linux-musl/release/radar-wsl-agent
 
@@ -62,9 +63,16 @@ jobs:
 
   windows-gnu-cross:
     name: Windows Cross-Build (x86_64-pc-windows-gnu)
+    needs: [linux-test-and-musl-agent]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Download static musl radar-wsl-agent
+        uses: actions/download-artifact@v4
+        with:
+          name: radar-wsl-agent-linux-x86_64-musl
+          path: dist-agent
 
       - name: Install MinGW-w64 cross toolchain
         run: |
@@ -81,24 +89,39 @@ jobs:
       - name: Run Clippy (Windows GNU target)
         run: cargo clippy --workspace --exclude radar-wsl-agent --target x86_64-pc-windows-gnu -- -D warnings
 
-      - name: Build release radar-app.exe (Windows GNU)
+      - name: Build single-file release dev-process-radar.exe (Windows GNU)
+        env:
+          RADAR_EMBED_WSL_AGENT: ${{ github.workspace }}/dist-agent/radar-wsl-agent
         run: |
           cargo build --release -p radar-app --target x86_64-pc-windows-gnu
-          file target/x86_64-pc-windows-gnu/release/radar-app.exe
-          ls -lh target/x86_64-pc-windows-gnu/release/radar-app.exe
+          cp target/x86_64-pc-windows-gnu/release/radar-app.exe target/x86_64-pc-windows-gnu/release/dev-process-radar.exe
+          file target/x86_64-pc-windows-gnu/release/dev-process-radar.exe
+          ls -lh target/x86_64-pc-windows-gnu/release/dev-process-radar.exe
+          x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/release/dev-process-radar.exe | grep "DLL Name:"
+          if x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/release/dev-process-radar.exe | grep -iE "DLL Name:.*(libgcc|libwinpthread|libstdc\+\+)"; then
+            echo "ERROR: non-Windows MinGW runtime DLL dependency detected!" >&2
+            exit 1
+          fi
 
-      - name: Upload radar-app.exe (GNU) artifact
+      - name: Upload dev-process-radar.exe (GNU) artifact
         uses: actions/upload-artifact@v4
         with:
           name: radar-app-windows-x86_64-gnu
-          path: target/x86_64-pc-windows-gnu/release/radar-app.exe
+          path: target/x86_64-pc-windows-gnu/release/dev-process-radar.exe
           if-no-files-found: error
 
   windows-native-msvc:
     name: Windows Native Tests & Release Build (MSVC)
+    needs: [linux-test-and-musl-agent]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Download static musl radar-wsl-agent
+        uses: actions/download-artifact@v4
+        with:
+          name: radar-wsl-agent-linux-x86_64-musl
+          path: dist-agent
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -109,12 +132,16 @@ jobs:
       - name: Run Windows unit tests
         run: cargo test --workspace --exclude radar-wsl-agent
 
-      - name: Build release radar-app.exe (Windows MSVC)
-        run: cargo build --release -p radar-app
+      - name: Build single-file release dev-process-radar.exe (Windows MSVC)
+        env:
+          RADAR_EMBED_WSL_AGENT: ${{ github.workspace }}\dist-agent\radar-wsl-agent
+        run: |
+          cargo build --release -p radar-app
+          Copy-Item target/release/radar-app.exe target/release/dev-process-radar.exe
 
-      - name: Upload radar-app.exe (MSVC) artifact
+      - name: Upload dev-process-radar.exe (MSVC) artifact
         uses: actions/upload-artifact@v4
         with:
           name: radar-app-windows-x86_64-msvc
-          path: target/release/radar-app.exe
+          path: target/release/dev-process-radar.exe
           if-no-files-found: error

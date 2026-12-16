@@ -20,7 +20,7 @@ use radar_core::{
     ProcessCollector, ProcessInfo, ProcessOrigin, SystemSnapshot, WslHostStatus, WslManager,
 };
 use radar_win::{WindowsActionExecutor, WindowsCollector};
-use radar_wsl_host::{NativeWslManager, WslConfig};
+use radar_wsl_host::{AgentBinarySource, NativeWslManager, WslConfig};
 
 /// Environment variable overriding the location of the static Linux `radar-wsl-agent` binary.
 pub const ENV_WSL_AGENT_PATH: &str = "RADAR_WSL_AGENT_PATH";
@@ -75,14 +75,23 @@ impl CollectorBackend {
 
     /// Create the native Windows backend (`WindowsCollector` + `NativeWslManager` + `WindowsActionExecutor`).
     pub fn native(interval_ms: u64) -> Self {
+        let agent_source = resolve_wsl_agent_source();
+        let agent_binary_path = match &agent_source {
+            Some(AgentBinarySource::HostPath(path)) => Some(path.clone()),
+            _ => None,
+        };
         let wsl_config = WslConfig {
-            agent_binary_path: resolve_wsl_agent_path(),
+            agent_binary_path,
             poll_interval_ms: interval_ms,
         };
+        let mut wsl = NativeWslManager::new(wsl_config);
+        if let Some(source) = agent_source {
+            wsl = wsl.with_binary_source(source);
+        }
 
         Self::Native {
             collector: Box::new(WindowsCollector::new()),
-            wsl: Box::new(NativeWslManager::new(wsl_config)),
+            wsl: Box::new(wsl),
             executor: Box::new(WindowsActionExecutor::new()),
             last_host_processes: Vec::new(),
         }
@@ -443,13 +452,51 @@ fn handle_command(
     true
 }
 
-/// Locate the static Linux `radar-wsl-agent` binary via `RADAR_WSL_AGENT_PATH` or next to the executable.
-pub fn resolve_wsl_agent_path() -> Option<PathBuf> {
+/// Compile-time embedded static Linux `radar-wsl-agent` binary when built with `RADAR_EMBED_WSL_AGENT`.
+#[cfg(has_embedded_wsl_agent)]
+const EMBEDDED_WSL_AGENT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/embedded_wsl_agent.bin"));
+
+/// Return the compile-time embedded static Linux `radar-wsl-agent` bytes, if present.
+pub fn embedded_wsl_agent_bytes() -> Option<&'static [u8]> {
+    #[cfg(has_embedded_wsl_agent)]
+    {
+        Some(EMBEDDED_WSL_AGENT)
+    }
+    #[cfg(not(has_embedded_wsl_agent))]
+    {
+        None
+    }
+}
+
+/// Resolve the static Linux `radar-wsl-agent` binary source in priority order:
+/// 1. Explicit `RADAR_WSL_AGENT_PATH` environment variable
+/// 2. Sibling `radar-wsl-agent` file next to the executable
+/// 3. Compile-time embedded `radar-wsl-agent` bytes (when built with `RADAR_EMBED_WSL_AGENT`)
+pub fn resolve_wsl_agent_source() -> Option<AgentBinarySource> {
     let env_val = std::env::var(ENV_WSL_AGENT_PATH).ok();
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
-    resolve_wsl_agent_path_from(env_val.as_deref(), exe_dir.as_deref())
+    resolve_wsl_agent_source_from(
+        env_val.as_deref(),
+        exe_dir.as_deref(),
+        embedded_wsl_agent_bytes(),
+    )
+}
+
+/// Pure helper for resolving [`AgentBinarySource`] (testable without mutating process env).
+pub fn resolve_wsl_agent_source_from(
+    env_override: Option<&str>,
+    exe_dir: Option<&Path>,
+    embedded: Option<&'static [u8]>,
+) -> Option<AgentBinarySource> {
+    if let Some(path) = resolve_wsl_agent_path_from(env_override, exe_dir) {
+        return Some(AgentBinarySource::HostPath(path));
+    }
+    embedded
+        .filter(|bytes| !bytes.is_empty())
+        .map(AgentBinarySource::EmbeddedBytes)
 }
 
 /// Pure helper for locating `radar-wsl-agent` (testable without mutating process env).
@@ -706,6 +753,52 @@ mod tests {
         assert_eq!(resolved, Some(sibling.clone()));
 
         let _ = std::fs::remove_file(&sibling);
+        let _ = std::fs::remove_dir(&tmp);
+    }
+
+    #[test]
+    fn resolves_wsl_agent_source_with_env_sibling_and_embedded_priority() {
+        const FAKE_ELF: &[u8] = b"\x7fELFstub-embedded-agent";
+
+        let tmp =
+            std::env::temp_dir().join(format!("radar-agent-src-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let sibling = tmp.join("radar-wsl-agent");
+        std::fs::write(&sibling, b"stub").expect("write temp sibling");
+
+        // 1. Explicit RADAR_WSL_AGENT_PATH wins over sibling and embedded.
+        assert_eq!(
+            resolve_wsl_agent_source_from(
+                Some("C:\\override\\radar-wsl-agent"),
+                Some(&tmp),
+                Some(FAKE_ELF),
+            ),
+            Some(AgentBinarySource::HostPath(PathBuf::from(
+                "C:\\override\\radar-wsl-agent"
+            )))
+        );
+
+        // 2. Sibling file wins over embedded when env var is unset or blank.
+        assert_eq!(
+            resolve_wsl_agent_source_from(Some("   "), Some(&tmp), Some(FAKE_ELF)),
+            Some(AgentBinarySource::HostPath(sibling.clone()))
+        );
+
+        let _ = std::fs::remove_file(&sibling);
+
+        // 3. Falls back to compile-time embedded bytes when no env var or sibling exists.
+        assert_eq!(
+            resolve_wsl_agent_source_from(None, Some(&tmp), Some(FAKE_ELF)),
+            Some(AgentBinarySource::EmbeddedBytes(FAKE_ELF))
+        );
+
+        // 4. Empty embedded bytes or None yields None.
+        assert_eq!(
+            resolve_wsl_agent_source_from(None, Some(&tmp), Some(b"")),
+            None
+        );
+        assert_eq!(resolve_wsl_agent_source_from(None, Some(&tmp), None), None);
+
         let _ = std::fs::remove_dir(&tmp);
     }
 
